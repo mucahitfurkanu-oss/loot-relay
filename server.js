@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v8-final-filter";
+const RELAY_VERSION = "v9-hard-stop-train";
 
 const cache = new Map();
 
@@ -39,6 +39,14 @@ function matchesQuery(title, q) {
   const normTitle = normalizeText(title);
   const terms = getQueryTerms(q);
   if (!normTitle || terms.length === 0) return false;
+  return terms.every((term) => normTitle.includes(term));
+}
+
+function isStrictTitleMatch(title, q) {
+  const normTitle = normalizeText(title);
+  const terms = getQueryTerms(q);
+  if (!normTitle || terms.length === 0) return false;
+  if (normTitle.includes("train sim world")) return false;
   return terms.every((term) => normTitle.includes(term));
 }
 
@@ -133,7 +141,7 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
   const matchedGames = games
     .filter((g) => {
       const name = String(g?.external || g?.title || "").trim();
-      return Boolean(g?.gameID && name && matchesQuery(name, q));
+      return Boolean(g?.gameID && name && isStrictTitleMatch(name, q));
     })
     .slice(0, 8);
 
@@ -156,8 +164,10 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
     const storeDeal = deals.find((d) => String(d.storeID) === String(storeId));
     if (!storeDeal) continue;
 
-    const gameTitle = String(detail?.info?.title || g.external || g.title || "").trim();
-    if (!matchesQuery(gameTitle, q)) continue;
+    const gameTitle = String(
+      detail?.info?.title || g.external || g.title || ""
+    ).trim();
+    if (!isStrictTitleMatch(gameTitle, q)) continue;
 
     const disc = Number(storeDeal.price);
     const orig = Number(storeDeal.retailPrice);
@@ -180,7 +190,7 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
     });
   }
 
-  return offers.slice(0, 8);
+  return offers.filter((o) => isStrictTitleMatch(o.title, q)).slice(0, 8);
 }
 
 async function queryGog(q) {
@@ -205,7 +215,7 @@ async function queryGog(q) {
           (item) =>
             item &&
             item.title &&
-            matchesQuery(item.title, q) &&
+            isStrictTitleMatch(item.title, q) &&
             item.price &&
             typeof item.price === "object"
         )
@@ -307,7 +317,7 @@ async function queryEpic(q) {
       (el) =>
         el &&
         el.title &&
-        matchesQuery(el.title, q) &&
+        isStrictTitleMatch(el.title, q) &&
         el.price?.totalPrice
     )
     .slice(0, 8)
@@ -346,7 +356,7 @@ async function queryEpic(q) {
   if (directOffers.length > 0) return directOffers;
 
   const fallback = await queryCheapSharkByGameIds(25, "epic", "Epic (CheapShark)", q);
-  return fallback.filter((item) => matchesQuery(item.title, q));
+  return fallback.filter((item) => isStrictTitleMatch(item.title, q));
 }
 
 const server = http.createServer(async (req, res) => {
@@ -406,7 +416,7 @@ const server = http.createServer(async (req, res) => {
         headers: { Referer: "https://www.cheapshark.com/" }
       });
       const matched = Array.isArray(games)
-        ? games.filter((g) => matchesQuery(g?.external || g?.title || "", q))
+        ? games.filter((g) => isStrictTitleMatch(g?.external || g?.title || "", q))
         : [];
       return sendJson(res, 200, {
         store: "epic-raw",
@@ -435,7 +445,10 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, { offers: hit.offers, cached: true, ver: RELAY_VERSION });
   }
 
-  const offers = store === "gog" ? await queryGog(q) : await queryEpic(q);
+  const rawOffers = store === "gog" ? await queryGog(q) : await queryEpic(q);
+  const offers = Array.isArray(rawOffers)
+    ? rawOffers.filter((item) => item && isStrictTitleMatch(item.title, q))
+    : [];
   cache.set(key, { at: Date.now(), offers });
   return sendJson(res, 200, { offers, cached: false, ver: RELAY_VERSION });
 });
