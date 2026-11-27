@@ -3,6 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_PREFIX = "v2:";
 
 const cache = new Map();
 
@@ -33,7 +34,6 @@ function matchesQuery(title, q) {
   const cleanTitle = String(title || "").toLowerCase();
   const terms = getQueryTerms(q);
   if (terms.length === 0) return true;
-  // Tüm terimlerin başlıkta geçmesini iste; tek terim varsa birebir içermeli
   return terms.every((term) => cleanTitle.includes(term));
 }
 
@@ -115,10 +115,10 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-async function queryCheapSharkGamesFallback(storeId, storeCode, labelSuffix, q) {
+async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
   const listUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
     q
-  )}&limit=8`;
+  )}&limit=10`;
   const games = await fetchJson(listUrl, {
     headers: { Referer: "https://www.cheapshark.com/" }
   });
@@ -127,7 +127,7 @@ async function queryCheapSharkGamesFallback(storeId, storeCode, labelSuffix, q) 
 
   const matchedGames = games
     .filter((g) => g && g.gameID && g.external && matchesQuery(g.external, q))
-    .slice(0, 6);
+    .slice(0, 8);
 
   if (matchedGames.length === 0) return [];
 
@@ -170,49 +170,6 @@ async function queryCheapSharkGamesFallback(storeId, storeCode, labelSuffix, q) 
   }
 
   return offers.slice(0, 8);
-}
-
-async function queryCheapSharkStore(storeId, storeCode, labelSuffix, q) {
-  const csUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=${storeId}&title=${encodeURIComponent(
-    q
-  )}&pageSize=20`;
-  const csDeals = await fetchJson(csUrl, {
-    headers: { Referer: "https://www.cheapshark.com/" }
-  });
-
-  const dealOffers = Array.isArray(csDeals)
-    ? csDeals
-        .filter(
-          (d) => d && d.title && d.salePrice != null && matchesQuery(d.title, q)
-        )
-        .slice(0, 8)
-        .map((d) => {
-          const disc = Number(d.salePrice);
-          const orig = Number(d.normalPrice);
-          if (!Number.isFinite(disc) || disc < 0) return null;
-
-          return {
-            s: storeCode,
-            title: `${d.title} • ${labelSuffix}`,
-            usd: disc,
-            fxMode: "usd-fx",
-            d:
-              orig > disc
-                ? Math.round(((orig - disc) / orig) * 100)
-                : Math.round(Number(d.savings || 0)),
-            url: d.dealID
-              ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
-                  d.dealID
-                )}`
-              : `https://www.cheapshark.com/`
-          };
-        })
-        .filter(Boolean)
-    : [];
-
-  if (dealOffers.length > 0) return dealOffers;
-
-  return queryCheapSharkGamesFallback(storeId, storeCode, labelSuffix, q);
 }
 
 async function queryGog(q) {
@@ -283,7 +240,7 @@ async function queryGog(q) {
 
   if (directOffers.length > 0) return directOffers;
 
-  return queryCheapSharkStore(31, "gog", "GOG (CheapShark)", q);
+  return queryCheapSharkByGameIds(31, "gog", "GOG (CheapShark)", q);
 }
 
 async function queryEpic(q) {
@@ -377,7 +334,7 @@ async function queryEpic(q) {
 
   if (directOffers.length > 0) return directOffers;
 
-  return queryCheapSharkStore(25, "epic", "Epic (CheapShark)", q);
+  return queryCheapSharkByGameIds(25, "epic", "Epic (CheapShark)", q);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -429,9 +386,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (store === "epic") {
-      const csUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=25&title=${encodeURIComponent(
+      const csUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
         q
-      )}&pageSize=5`;
+      )}&limit=5`;
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 8500);
       try {
@@ -441,12 +398,12 @@ const server = http.createServer(async (req, res) => {
         });
         const text = await r.text();
         return sendJson(res, 200, {
-          store: "epic-cheapshark",
+          store: "epic-games",
           status: r.status,
           sample: text.slice(0, 800)
         });
       } catch (e) {
-        return sendJson(res, 200, { store: "epic-cheapshark", error: String(e) });
+        return sendJson(res, 200, { store: "epic-games", error: String(e) });
       } finally {
         clearTimeout(t);
       }
@@ -463,7 +420,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 400, { offers: [] });
   }
 
-  const key = `${store}:${q.toLowerCase()}`;
+  const key = `${CACHE_PREFIX}${store}:${q.toLowerCase()}`;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
     return sendJson(res, 200, { offers: hit.offers, cached: true });
