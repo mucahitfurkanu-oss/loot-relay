@@ -1,7 +1,7 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v25-epic-backoff";
+const VER = "v26-gog-try";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -311,15 +311,14 @@ function extractGogPrice(prod, fallbackCurrency) {
 
 async function queryGog(q, fx) {
   for (const term of candidateQueries(q)) {
-    const urls = [
-      {
-        url:
-          "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game,pack&query=" +
-          encodeURIComponent("like:" + term) +
-          "&countryCode=TR&currencyCode=USD&locale=en-US",
-        cur: "USD"
-      }
-    ];
+    // Önce Türkiye mağazasının TL fiyatı; yanıt gelmezse USD yedeği
+    const urls = ["TRY", "USD"].map((cur) => ({
+      url:
+        "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game,pack&query=" +
+        encodeURIComponent("like:" + term) +
+        "&countryCode=TR&currencyCode=" + cur + "&locale=en-US",
+      cur
+    }));
 
     for (const cfg of urls) {
       const data = await fetchJson(cfg.url);
