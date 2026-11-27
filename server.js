@@ -257,7 +257,48 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { error: "Unauthorized" });
     }
   }
+if (url.pathname === "/debug") {
+    const store = (url.searchParams.get("store") || "").toLowerCase();
+    const q = (url.searchParams.get("q") || "Witcher").trim().slice(0, 100);
 
+    if (store === "gog") {
+      const gogUrl = `https://catalog.gog.com/v1/catalog?limit=5&order=desc:score&productType=in:game&query=${encodeURIComponent(q)}&country=US&currency=USD&locale=en-US`;
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 9000);
+      try {
+        const r = await fetch(gogUrl, { headers: { ...HEADERS, Referer: "https://www.gog.com/en/games" }, signal: ctl.signal });
+        const text = await r.text();
+        return sendJson(res, 200, { store: "gog", status: r.status, sample: text.slice(0, 500) });
+      } catch (e) {
+        return sendJson(res, 200, { store: "gog", error: String(e) });
+      } finally {
+        clearTimeout(t);
+      }
+    }
+
+    if (store === "epic") {
+      const graphqlBody = {
+        query: `query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) { Catalog { searchStore(allowCountries: $allowCountries, category: $category, count: $count, country: $country, keywords: $keywords, locale: $locale, sortBy: $sortBy, sortDir: $sortDir, withPrice: $withPrice) { elements { title price(country: $country) { totalPrice { discountPrice originalPrice currencyCode } } } } } }`,
+        variables: { allowCountries: "US", category: "games/edition/base|software/game|games/edition", count: 5, country: "US", keywords: q, locale: "en-US", sortBy: "relevancy", sortDir: "DESC", withPrice: true }
+      };
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 9000);
+      try {
+        const r = await fetch("https://store.epicgames.com/graphql", {
+          method: "POST",
+          headers: { ...HEADERS, "Content-Type": "application/json", Origin: "https://store.epicgames.com", Referer: "https://store.epicgames.com/en-US/browse" },
+          body: JSON.stringify(graphqlBody),
+          signal: ctl.signal
+        });
+        const text = await r.text();
+        return sendJson(res, 200, { store: "epic", status: r.status, sample: text.slice(0, 500) });
+      } catch (e) {
+        return sendJson(res, 200, { store: "epic", error: String(e) });
+      } finally {
+        clearTimeout(t);
+      }
+    }
+  }
   if (url.pathname !== "/relay") {
     return sendJson(res, 404, { error: "Not found" });
   }
