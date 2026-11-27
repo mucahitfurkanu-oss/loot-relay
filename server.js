@@ -1,7 +1,7 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v23-hybrid-ready";
+const VER = "v24-gog-fix";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -30,6 +30,15 @@ const BLOCKED_WORDS = new Set([
 ]);
 
 const cache = new Map();
+const EMPTY_TTL_MS = 60 * 1000; // boş/başarısız sonuç kısa süre saklanır
+const MAX_CACHE = 500;
+const lastErrors = {}; // hangi sitenin ne hata verdiği, /health içinde görünür
+
+function noteError(url, reason) {
+  const host = new URL(url).hostname;
+  lastErrors[host] = { reason, at: new Date().toISOString() };
+  console.warn("Alınamadı:", host, reason);
+}
 
 function norm(s) {
   return String(s || "")
@@ -95,9 +104,13 @@ async function fetchText(url, headers = {}, timeoutMs = 7500) {
         ...headers
       }
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      noteError(url, "HTTP " + res.status);
+      return null;
+    }
     return await res.text();
-  } catch {
+  } catch (e) {
+    noteError(url, e.name);
     return null;
   } finally {
     clearTimeout(timer);
@@ -163,7 +176,7 @@ function buildOffer({ s, title, currency, amount, origAmount, url, fx }) {
 function candidateQueries(q) {
   const cleaned = String(q || "")
     .replace(/^(the|a|an)\s+/i, "")
-    .replace(/[:–—-].*$/, "")
+    .replace(/(:|\s[–—-]\s).*$/, "")
     .trim();
   return Array.from(new Set([q, cleaned].filter((x) => x && x.length >= 2)));
 }
@@ -247,6 +260,7 @@ async function queryXbox(q, fx) {
 function parseMoneyNumber(raw) {
   if (raw == null) return NaN;
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN;
+  if (typeof raw === "object") return parseMoneyNumber(raw.amount);
   const s = String(raw).replace(/[^\d.,-]/g, "").trim();
   if (!s) return NaN;
   if (s.includes(",") && s.includes(".")) {
@@ -279,7 +293,7 @@ function extractGogPrice(prod, fallbackCurrency) {
   const amount = parseMoneyNumber(finalRaw);
   const origAmount = parseMoneyNumber(baseRaw);
   const hint = `${String(finalRaw || "")} ${String(baseRaw || "")} ${String(price.currency || "")}`;
-  let currency = String(price.currency || price.currencyCode || "").toUpperCase();
+  let currency = String(price.finalMoney?.currency || price.currency || price.currencyCode || "").toUpperCase();
   if (!currency) {
     if (hint.includes("₺") || /TRY/i.test(hint)) currency = "TRY";
     else if (hint.includes("€") || /EUR/i.test(hint)) currency = "EUR";
@@ -295,22 +309,9 @@ async function queryGog(q, fx) {
     const urls = [
       {
         url:
-          "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=" +
-          encodeURIComponent(term) +
-          "&country=TR&currency=TRY&locale=en-US",
-        cur: "TRY"
-      },
-      {
-        url:
-          "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=" +
-          encodeURIComponent(term) +
-          "&country=US&currency=USD&locale=en-US",
-        cur: "USD"
-      },
-      {
-        url:
-          "https://embed.gog.com/games/ajax/filtered?mediaType=game&search=" +
-          encodeURIComponent(term),
+          "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game,pack&query=" +
+          encodeURIComponent("like:" + term) +
+          "&countryCode=TR&currencyCode=USD&locale=en-US",
         cur: "USD"
       }
     ];
@@ -323,8 +324,9 @@ async function queryGog(q, fx) {
           ? data.items
           : [];
 
-      const offers = prods
-        .filter((p) => p?.title && isExactOrCoreGameMatch(q, p.title))
+      const matches = prods.filter((p) => p?.title && isExactOrCoreGameMatch(q, p.title));
+      const exact = matches.filter((p) => norm(p.title) === norm(q)); // birebir ad öncelikli
+      const offers = (exact.length ? exact : matches)
         .map((p) => {
           const { amount, origAmount, currency } = extractGogPrice(p, cfg.cur);
           const slug = p.slug
@@ -418,7 +420,7 @@ async function queryEpic(q, fx) {
 async function getStoreOffers(store, q) {
   const key = `${store}:${norm(q)}`;
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < TTL_MS) return hit.val;
+  if (hit && Date.now() - hit.at < (hit.val.length ? TTL_MS : EMPTY_TTL_MS)) return hit.val;
 
   const fx = await getFxRates();
   let offers = [];
@@ -427,6 +429,7 @@ async function getStoreOffers(store, q) {
   else if (store === "gog") offers = await queryGog(q, fx);
   else if (store === "epic") offers = await queryEpic(q, fx);
 
+  if (cache.size >= MAX_CACHE) cache.delete(cache.keys().next().value);
   cache.set(key, { at: Date.now(), val: offers });
   return offers;
 }
@@ -447,6 +450,19 @@ async function buildPool() {
   return results;
 }
 
+// Havuz arka planda hazırlanır; /pool isteği beklemeden son hali döndürür
+let pool = [];
+let poolRefresh = null;
+function refreshPool() {
+  if (!poolRefresh) {
+    poolRefresh = buildPool()
+      .then((items) => { pool = items; })
+      .catch((e) => console.error("Havuz hatası", e))
+      .finally(() => { poolRefresh = null; });
+  }
+  return poolRefresh;
+}
+
 function sendJson(res, code, body) {
   res.writeHead(code, {
     "Content-Type": "application/json; charset=utf-8",
@@ -458,16 +474,17 @@ function sendJson(res, code, body) {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url || "/", "http://localhost:" + PORT);
   if (u.pathname === "/health") {
-    return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, queries: QUERIES.length });
+    return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, queries: QUERIES.length, poolReady: pool.length > 0, lastErrors });
   }
   if (u.pathname === "/pool") {
-    const items = await buildPool();
+    refreshPool(); // bekletmeden yenile (önbellek gereksiz isteği önler)
+    const items = pool;
     const totalOffers = items.reduce((n, x) => n + x.offers.length, 0);
     return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, count: items.length, totalOffers, items });
   }
   if (u.pathname === "/relay") {
     const store = (u.searchParams.get("store") || "").toLowerCase();
-    const q = (u.searchParams.get("q") || "").trim();
+    const q = (u.searchParams.get("q") || "").trim().slice(0, 120);
     if (!STORES.includes(store)) return sendJson(res, 400, { offers: [], ver: VER });
     if (!q) return sendJson(res, 200, { offers: [], cached: true, ver: VER });
     const offers = await getStoreOffers(store, q);
@@ -476,4 +493,8 @@ const server = http.createServer(async (req, res) => {
   return sendJson(res, 404, { error: "Not found" });
 });
 
-server.listen(PORT, () => console.log("Listening", PORT, VER));
+server.listen(PORT, () => {
+  console.log("Listening", PORT, VER);
+  refreshPool();
+  setInterval(refreshPool, TTL_MS);
+});
