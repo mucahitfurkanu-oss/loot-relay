@@ -100,7 +100,7 @@ async function fetchJson(url, options = {}) {
 }
 
 async function queryGog(q) {
-  const url = `https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=${encodeURIComponent(
+  const url = `https://catalog.gog.com/v1/catalog?limit=25&order=desc:score&productType=in:game&query=${encodeURIComponent(
     q
   )}&country=US&currency=USD&locale=en-US`;
 
@@ -118,12 +118,11 @@ async function queryGog(q) {
   if (!Array.isArray(list) || list.length === 0) return [];
 
   return list
-    .filter((item) => item && item.title)
-    .slice(0, 8)
+    .filter((item) => item && item.title && item.price && typeof item.price === "object")
     .map((item) => {
-      const p = item.price && typeof item.price === "object" ? item.price : {};
+      const p = item.price;
       let disc = extractAnyPrice(
-        p.finalMoney ?? p.finalPrice ?? p.final ?? item.price
+        p.finalMoney ?? p.finalPrice ?? p.final ?? p
       );
       let orig = extractAnyPrice(p.baseMoney ?? p.basePrice ?? p.base ?? null);
 
@@ -134,7 +133,7 @@ async function queryGog(q) {
         orig = Number((orig / 100).toFixed(2));
       }
 
-      if (disc == null || disc < 0) return null;
+      if (disc == null || !Number.isFinite(disc) || disc < 0) return null;
 
       const slug =
         item.slug ||
@@ -156,7 +155,8 @@ async function queryGog(q) {
           : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
       };
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    .slice(0, 8);
 }
 
 async function queryEpic(q) {
@@ -262,7 +262,7 @@ const server = http.createServer(async (req, res) => {
     const q = (url.searchParams.get("q") || "Witcher").trim().slice(0, 100);
 
     if (store === "gog") {
-      const gogUrl = `https://catalog.gog.com/v1/catalog?limit=5&order=desc:score&productType=in:game&query=${encodeURIComponent(
+      const gogUrl = `https://catalog.gog.com/v1/catalog?limit=15&order=desc:score&productType=in:game&query=${encodeURIComponent(
         q
       )}&country=US&currency=USD&locale=en-US`;
       const ctl = new AbortController();
@@ -273,7 +273,7 @@ const server = http.createServer(async (req, res) => {
           signal: ctl.signal
         });
         const text = await r.text();
-        const idx = text.indexOf('"price"');
+        const idx = text.indexOf('"price":{');
         const snippet =
           idx > -1
             ? text.slice(Math.max(0, idx - 60), idx + 350)
@@ -281,7 +281,7 @@ const server = http.createServer(async (req, res) => {
         return sendJson(res, 200, {
           store: "gog",
           status: r.status,
-          hasPriceKey: idx > -1,
+          hasPriceObj: idx > -1,
           sample: snippet
         });
       } catch (e) {
