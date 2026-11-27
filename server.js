@@ -1,7 +1,7 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v24-gog-fix";
+const VER = "v25-epic-backoff";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -32,6 +32,8 @@ const BLOCKED_WORDS = new Set([
 const cache = new Map();
 const EMPTY_TTL_MS = 60 * 1000; // boş/başarısız sonuç kısa süre saklanır
 const MAX_CACHE = 500;
+const EPIC_BACKOFF_MS = 6 * 60 * 60 * 1000; // 403 sonrası Epic bu süre sorgulanmaz
+let epicBlockedUntil = 0;
 const lastErrors = {}; // hangi sitenin ne hata verdiği, /health içinde görünür
 
 function noteError(url, reason) {
@@ -106,6 +108,9 @@ async function fetchText(url, headers = {}, timeoutMs = 7500) {
     });
     if (!res.ok) {
       noteError(url, "HTTP " + res.status);
+      if (res.status === 403 && new URL(url).hostname === "store.epicgames.com") {
+        epicBlockedUntil = Date.now() + EPIC_BACKOFF_MS;
+      }
       return null;
     }
     return await res.text();
@@ -363,6 +368,7 @@ async function queryEpic(q, fx) {
 
   for (const term of candidateQueries(q)) {
     for (const sha256Hash of hashes) {
+      if (Date.now() < epicBlockedUntil) return [];
       const vars = {
         allowCountries: "US",
         category: "games/edition/base|software/game|games/edition",
@@ -434,6 +440,8 @@ async function getStoreOffers(store, q) {
   return offers;
 }
 
+let epicTurn = Promise.resolve();
+
 async function buildPool() {
   const now = new Date().toISOString();
   const results = [];
@@ -441,7 +449,7 @@ async function buildPool() {
     const [steam, xbox, epic, gog] = await Promise.all([
       getStoreOffers("steam", q),
       getStoreOffers("xbox", q),
-      getStoreOffers("epic", q),
+      (epicTurn = epicTurn.then(() => getStoreOffers("epic", q))),
       getStoreOffers("gog", q)
     ]);
     const offers = [...steam, ...xbox, ...epic, ...gog];
