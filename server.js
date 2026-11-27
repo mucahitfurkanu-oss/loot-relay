@@ -8,7 +8,7 @@ const cache = new Map();
 
 const HEADERS = {
   "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "LootRelay/1.0 (Mozilla/5.0; Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   Accept: "application/json, text/plain, */*",
   "Accept-Language": "en-US,en;q=0.9"
 };
@@ -160,6 +160,7 @@ async function queryGog(q) {
 }
 
 async function queryEpic(q) {
+  // 1) Direct Epic GraphQL attempt
   const graphqlBody = {
     query: `
       query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) {
@@ -207,7 +208,7 @@ async function queryEpic(q) {
   });
 
   const elements = data?.data?.Catalog?.searchStore?.elements || [];
-  return elements
+  const directOffers = elements
     .filter((el) => el && el.title && el.price?.totalPrice)
     .slice(0, 8)
     .map((el) => {
@@ -236,6 +237,44 @@ async function queryEpic(q) {
         url: slug
           ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(
               String(slug).replace(/\/home$/, "")
+            )}`
+          : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(q)}`
+      };
+    })
+    .filter(Boolean);
+
+  if (directOffers.length > 0) return directOffers;
+
+  // 2) Fallback via CheapShark API (storeID=25 -> Epic Games Store) when Epic WAF blocks server IP
+  const csUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=25&title=${encodeURIComponent(
+    q
+  )}&pageSize=12`;
+  const csDeals = await fetchJson(csUrl, {
+    headers: { Referer: "https://www.cheapshark.com/" }
+  });
+
+  if (!Array.isArray(csDeals) || csDeals.length === 0) return [];
+
+  return csDeals
+    .filter((d) => d && d.title && d.salePrice != null)
+    .slice(0, 8)
+    .map((d) => {
+      const disc = Number(d.salePrice);
+      const orig = Number(d.normalPrice);
+      if (!Number.isFinite(disc) || disc < 0) return null;
+
+      return {
+        s: "epic",
+        title: `${d.title} • Epic (CheapShark)`,
+        usd: disc,
+        fxMode: "usd-fx",
+        d:
+          orig > disc
+            ? Math.round(((orig - disc) / orig) * 100)
+            : Math.round(Number(d.savings || 0)),
+        url: d.dealID
+          ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
+              d.dealID
             )}`
           : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(q)}`
       };
@@ -273,15 +312,15 @@ const server = http.createServer(async (req, res) => {
           signal: ctl.signal
         });
         const text = await r.text();
-        const idx = text.indexOf('"price":{');
+        const idx = text.indexOf('"price"');
         const snippet =
           idx > -1
-            ? text.slice(Math.max(0, idx - 60), idx + 350)
+            ? text.slice(Math.max(0, idx - 40), idx + 220)
             : text.slice(0, 800);
         return sendJson(res, 200, {
           store: "gog",
           status: r.status,
-          hasPriceObj: idx > -1,
+          hasPriceKey: idx > -1,
           sample: snippet
         });
       } catch (e) {
@@ -292,42 +331,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (store === "epic") {
-      const graphqlBody = {
-        query: `query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) { Catalog { searchStore(allowCountries: $allowCountries, category: $category, count: $count, country: $country, keywords: $keywords, locale: $locale, sortBy: $sortBy, sortDir: $sortDir, withPrice: $withPrice) { elements { title price(country: $country) { totalPrice { discountPrice originalPrice currencyCode } } } } } }`,
-        variables: {
-          allowCountries: "US",
-          category: "games/edition/base|software/game|games/edition",
-          count: 5,
-          country: "US",
-          keywords: q,
-          locale: "en-US",
-          sortBy: "relevancy",
-          sortDir: "DESC",
-          withPrice: true
-        }
-      };
+      const csUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=25&title=${encodeURIComponent(
+        q
+      )}&pageSize=5`;
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 9000);
       try {
-        const r = await fetch("https://store.epicgames.com/graphql", {
-          method: "POST",
-          headers: {
-            ...HEADERS,
-            "Content-Type": "application/json",
-            Origin: "https://store.epicgames.com",
-            Referer: "https://store.epicgames.com/en-US/browse"
-          },
-          body: JSON.stringify(graphqlBody),
+        const r = await fetch(csUrl, {
+          headers: { ...HEADERS, Referer: "https://www.cheapshark.com/" },
           signal: ctl.signal
         });
         const text = await r.text();
         return sendJson(res, 200, {
-          store: "epic",
+          store: "epic-cheapshark",
           status: r.status,
           sample: text.slice(0, 800)
         });
       } catch (e) {
-        return sendJson(res, 200, { store: "epic", error: String(e) });
+        return sendJson(res, 200, { store: "epic-cheapshark", error: String(e) });
       } finally {
         clearTimeout(t);
       }
