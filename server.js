@@ -273,10 +273,16 @@ const server = http.createServer(async (req, res) => {
           signal: ctl.signal
         });
         const text = await r.text();
+        const idx = text.indexOf('"price"');
+        const snippet =
+          idx > -1
+            ? text.slice(Math.max(0, idx - 60), idx + 350)
+            : text.slice(0, 800);
         return sendJson(res, 200, {
           store: "gog",
           status: r.status,
-          sample: text.slice(0, 800)
+          hasPriceKey: idx > -1,
+          sample: snippet
         });
       } catch (e) {
         return sendJson(res, 200, { store: "gog", error: String(e) });
