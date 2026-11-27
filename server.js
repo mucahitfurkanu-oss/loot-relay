@@ -1,0 +1,212 @@
+import http from "node:http";
+
+const PORT = process.env.PORT || 3000;
+const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
+const cache = new Map();
+
+const HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Accept": "application/json, text/plain, */*",
+  "Accept-Language": "en-US,en;q=0.9,tr;q=0.8"
+};
+
+const EPIC_HASHES = [
+  "7d54399ad8b8b5538bc2d93ee66b07014432b5488945cda35fe0b1fc70eea83a",
+  "6b0541b5d972785562956192030c015984341572592169648604986214072984"
+];
+
+function sendJson(res, status, data) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(data));
+}
+
+function parsePriceValue(val) {
+  if (val == null) return null;
+  if (typeof val === "number") return Number.isFinite(val) ? val : null;
+  if (typeof val === "object") {
+    const inner = val.amount ?? val.value ?? val.final ?? val.finalAmount ?? val.numeric ?? null;
+    if (inner != null) return parsePriceValue(inner);
+    return null;
+  }
+  const s = String(val).replace(/[^\d.,-]/g, "").trim();
+  if (!s) return null;
+  if (s.includes(",") && s.includes(".")) {
+    const lastComma = s.lastIndexOf(",");
+    const lastDot = s.lastIndexOf(".");
+    const norm = lastComma > lastDot ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, "");
+    const n = Number(norm);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (s.includes(",")) {
+    const parts = s.split(",");
+    const norm = parts[parts.length - 1].length <= 2 ? s.replace(",", ".") : s.replace(/,/g, "");
+    const n = Number(norm);
+    return Number.isFinite(n) ? n : null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function fetchJson(url, extra = {}) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch(url, { signal: ctl.signal, headers: { ...HEADERS, ...extra } });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function queryGog(q) {
+  const urls = [
+    `https://catalog.gog.com/v1/catalog?limit=15&order=desc:score&productType=in:game&query=${encodeURIComponent(q)}&country=US&currency=USD&locale=en-US`,
+    `https://embed.gog.com/games/ajax/filtered?mediaType=game&search=${encodeURIComponent(q)}`
+  ];
+
+  for (const u of urls) {
+    const data = await fetchJson(u, { "Referer": "https://www.gog.com/en/games" });
+    const list = data && (data.products || data.items || data.games);
+    if (Array.isArray(list) && list.length > 0) {
+      const offers = list
+        .filter(item => item && item.title)
+        .slice(0, 6)
+        .map(item => {
+          const p = item.price && typeof item.price === "object" ? item.price : {};
+          const rawFinal = p.finalMoney ?? p.finalAmount ?? p.final ?? p.amount ?? item.price;
+          const rawBase = p.baseMoney ?? p.baseAmount ?? p.base ?? null;
+
+          let disc = parsePriceValue(rawFinal);
+          const orig = parsePriceValue(rawBase);
+
+          // Bazı GOG uç noktalarında tutar cent/kuruş cinsinden string/sayı gelebiliyor
+          if (disc != null && disc > 500 && !String(rawFinal).includes(".") && !String(rawFinal).includes(",")) {
+            disc = Number((disc / 100).toFixed(2));
+          }
+
+          if (disc == null || disc <= 0) return null;
+
+          const curText = String(p.currency || p.currencyCode || rawFinal?.currency || rawFinal || "").toUpperCase();
+          const isTry = curText.includes("TRY") || curText.includes("₺");
+          const isEur = curText.includes("EUR") || curText.includes("€");
+
+          const slug = item.slug || (item.storeLink ? String(item.storeLink).split("/game/")[1] : "");
+          return {
+            s: "gog",
+            title: `${item.title} • GOG Relay`,
+            tl: isTry ? disc : undefined,
+            usd: !isTry && !isEur ? disc : undefined,
+            fxMode: isTry ? "direct-try" : "usd-fx",
+            d: orig && orig > disc ? Math.round(((orig - disc) / orig) * 100) : 0,
+            url: slug
+              ? `https://www.gog.com/en/game/${encodeURIComponent(String(slug).replace(/^\/+|\/+$/g, ""))}`
+              : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
+          };
+        })
+        .filter(Boolean);
+      if (offers.length > 0) return offers;
+    }
+  }
+  return [];
+}
+
+async function queryEpic(q) {
+  for (const hash of EPIC_HASHES) {
+    const variables = {
+      allowCountries: "US",
+      category: "games/edition/base|software/game|games/edition",
+      count: 15,
+      country: "US",
+      keywords: q,
+      locale: "en-US",
+      sortBy: "relevancy",
+      sortDir: "DESC",
+      withPrice: true
+    };
+    const extensions = {
+      persistedQuery: { version: 1, sha256Hash: hash }
+    };
+    const url =
+      "https://store.epicgames.com/graphql?operationName=searchStoreQuery&variables=" +
+      encodeURIComponent(JSON.stringify(variables)) +
+      "&extensions=" +
+      encodeURIComponent(JSON.stringify(extensions));
+
+    const data = await fetchJson(url, {
+      "Origin": "https://store.epicgames.com",
+      "Referer": "https://store.epicgames.com/en-US/browse"
+    });
+
+    const elements = data?.data?.Catalog?.searchStore?.elements || [];
+    const offers = elements
+      .filter(el => el && el.title && el.price?.totalPrice)
+      .slice(0, 6)
+      .map(el => {
+        const p = el.price.totalPrice;
+        const disc = Number(p.discountPrice) / 100;
+        const orig = Number(p.originalPrice) / 100;
+        if (!Number.isFinite(disc) || disc < 0) return null;
+        if (disc === 0 && !(orig > 0)) return null;
+        const slug = el.catalogNs?.mappings?.[0]?.pageSlug || el.productSlug || el.urlSlug;
+        return {
+          s: "epic",
+          title: `${el.title} • Epic Relay`,
+          usd: p.currencyCode === "USD" ? disc : undefined,
+          tl: p.currencyCode === "TRY" ? disc : undefined,
+          fxMode: p.currencyCode === "TRY" ? "direct-try" : "usd-fx",
+          d: orig > 0 && disc < orig ? Math.round(((orig - disc) / orig) * 100) : 0,
+          url: slug
+            ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(String(slug).replace(/\/home$/, ""))}`
+            : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(q)}`
+        };
+      })
+      .filter(Boolean);
+
+    if (offers.length > 0) return offers;
+  }
+  return [];
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url || "/", `http://localhost:${PORT}`);
+
+  if (url.pathname === "/health") {
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (RELAY_TOKEN) {
+    const auth = req.headers.authorization || "";
+    if (auth !== `Bearer ${RELAY_TOKEN}`) {
+      return sendJson(res, 401, { error: "Unauthorized" });
+    }
+  }
+
+  if (url.pathname !== "/relay") {
+    return sendJson(res, 404, { error: "Not found" });
+  }
+
+  const store = (url.searchParams.get("store") || "").toLowerCase();
+  const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
+  if (!q || (store !== "gog" && store !== "epic")) {
+    return sendJson(res, 400, { offers: [] });
+  }
+
+  const key = `${store}:${q.toLowerCase()}`;
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
+    return sendJson(res, 200, { offers: hit.offers, cached: true });
+  }
+
+  const offers = store === "gog" ? await queryGog(q) : await queryEpic(q);
+  cache.set(key, { at: Date.now(), offers });
+  return sendJson(res, 200, { offers, cached: false });
+});
+
+server.listen(PORT, () => {
+  console.log(`Loot relay listening on port ${PORT}`);
+});
