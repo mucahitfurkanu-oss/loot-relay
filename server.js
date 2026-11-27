@@ -3,9 +3,26 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v9-hard-stop-train";
+const POOL_REFRESH_MS = 15 * 60 * 1000;
+const RELAY_VERSION = "v10-data-pool";
+
+const SEED_QUERIES = [
+  "Witcher",
+  "Cyberpunk",
+  "Hades",
+  "Baldur's Gate 3",
+  "Elden Ring",
+  "Red Dead Redemption 2",
+  "Grand Theft Auto V",
+  "God of War",
+  "Hogwarts Legacy",
+  "Alan Wake 2"
+];
 
 const cache = new Map();
+const pool = new Map();
+let lastPoolSyncAt = null;
+let poolSyncInFlight = false;
 
 const HEADERS = {
   "User-Agent":
@@ -33,13 +50,6 @@ function getQueryTerms(q) {
   return normalizeText(q)
     .split(/\s+/)
     .filter((t) => t.length >= 2);
-}
-
-function matchesQuery(title, q) {
-  const normTitle = normalizeText(title);
-  const terms = getQueryTerms(q);
-  if (!normTitle || terms.length === 0) return false;
-  return terms.every((term) => normTitle.includes(term));
 }
 
 function isStrictTitleMatch(title, q) {
@@ -224,7 +234,9 @@ async function queryGog(q) {
           let disc = extractAnyPrice(
             p.finalMoney ?? p.finalPrice ?? p.final ?? p
           );
-          let orig = extractAnyPrice(p.baseMoney ?? p.basePrice ?? p.base ?? null);
+          let orig = extractAnyPrice(
+            p.baseMoney ?? p.basePrice ?? p.base ?? null
+          );
 
           if (disc != null && disc >= 100 && Number.isInteger(disc)) {
             disc = Number((disc / 100).toFixed(2));
@@ -355,15 +367,69 @@ async function queryEpic(q) {
 
   if (directOffers.length > 0) return directOffers;
 
-  const fallback = await queryCheapSharkByGameIds(25, "epic", "Epic (CheapShark)", q);
+  const fallback = await queryCheapSharkByGameIds(
+    25,
+    "epic",
+    "Epic (CheapShark)",
+    q
+  );
   return fallback.filter((item) => isStrictTitleMatch(item.title, q));
 }
+
+async function fetchStoreOffers(store, q) {
+  const rawOffers = store === "gog" ? await queryGog(q) : await queryEpic(q);
+  return Array.isArray(rawOffers)
+    ? rawOffers.filter((item) => item && isStrictTitleMatch(item.title, q))
+    : [];
+}
+
+async function syncPool(queries = SEED_QUERIES) {
+  if (poolSyncInFlight) return;
+  poolSyncInFlight = true;
+  try {
+    for (const q of queries) {
+      const key = q.toLowerCase();
+      const [epicOffers, gogOffers] = await Promise.all([
+        fetchStoreOffers("epic", q),
+        fetchStoreOffers("gog", q)
+      ]);
+      const combined = [...epicOffers, ...gogOffers];
+      pool.set(key, {
+        query: q,
+        epic: epicOffers,
+        gog: gogOffers,
+        offers: combined,
+        updatedAt: new Date().toISOString()
+      });
+      cache.set(`${RELAY_VERSION}:epic:${key}`, {
+        at: Date.now(),
+        offers: epicOffers
+      });
+      cache.set(`${RELAY_VERSION}:gog:${key}`, {
+        at: Date.now(),
+        offers: gogOffers
+      });
+    }
+    lastPoolSyncAt = new Date().toISOString();
+  } finally {
+    poolSyncInFlight = false;
+  }
+}
+
+setInterval(() => {
+  syncPool().catch(() => {});
+}, POOL_REFRESH_MS);
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://localhost:${PORT}`);
 
   if (url.pathname === "/health") {
-    return sendJson(res, 200, { ok: true, ver: RELAY_VERSION });
+    return sendJson(res, 200, {
+      ok: true,
+      ver: RELAY_VERSION,
+      poolCount: pool.size,
+      lastPoolSyncAt
+    });
   }
 
   if (RELAY_TOKEN) {
@@ -373,60 +439,18 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (url.pathname === "/debug") {
-    const store = (url.searchParams.get("store") || "").toLowerCase();
-    const q = (url.searchParams.get("q") || "Witcher").trim().slice(0, 100);
-
-    if (store === "gog") {
-      const gogUrl = `https://catalog.gog.com/v1/catalog?limit=15&order=desc:score&productType=in:game&query=${encodeURIComponent(
-        q
-      )}&country=US&currency=USD&locale=en-US`;
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 8500);
-      try {
-        const r = await fetch(gogUrl, {
-          headers: { ...HEADERS, Referer: "https://www.gog.com/en/games" },
-          signal: ctl.signal
-        });
-        const text = await r.text();
-        const idx = text.indexOf('"price"');
-        const snippet =
-          idx > -1
-            ? text.slice(Math.max(0, idx - 40), idx + 220)
-            : text.slice(0, 800);
-        return sendJson(res, 200, {
-          store: "gog",
-          ver: RELAY_VERSION,
-          status: r.status,
-          hasPriceKey: idx > -1,
-          sample: snippet
-        });
-      } catch (e) {
-        return sendJson(res, 200, { store: "gog", ver: RELAY_VERSION, error: String(e) });
-      } finally {
-        clearTimeout(t);
-      }
+  if (url.pathname === "/pool") {
+    if (pool.size === 0 && !poolSyncInFlight) {
+      await syncPool();
     }
-
-    if (store === "epic" || store === "epic-raw") {
-      const csUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
-        q
-      )}&limit=15`;
-      const games = await fetchJson(csUrl, {
-        headers: { Referer: "https://www.cheapshark.com/" }
-      });
-      const matched = Array.isArray(games)
-        ? games.filter((g) => isStrictTitleMatch(g?.external || g?.title || "", q))
-        : [];
-      return sendJson(res, 200, {
-        store: "epic-raw",
-        ver: RELAY_VERSION,
-        totalGames: Array.isArray(games) ? games.length : 0,
-        matchedCount: matched.length,
-        matchedTitles: matched.map((g) => g.external || g.title),
-        rawSample: Array.isArray(games) ? games.slice(0, 3) : null
-      });
-    }
+    const items = Array.from(pool.values());
+    return sendJson(res, 200, {
+      ok: true,
+      ver: RELAY_VERSION,
+      count: items.length,
+      lastPoolSyncAt,
+      items
+    });
   }
 
   if (url.pathname !== "/relay") {
@@ -442,17 +466,23 @@ const server = http.createServer(async (req, res) => {
   const key = `${RELAY_VERSION}:${store}:${q.toLowerCase()}`;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-    return sendJson(res, 200, { offers: hit.offers, cached: true, ver: RELAY_VERSION });
+    return sendJson(res, 200, {
+      offers: hit.offers,
+      cached: true,
+      ver: RELAY_VERSION
+    });
   }
 
-  const rawOffers = store === "gog" ? await queryGog(q) : await queryEpic(q);
-  const offers = Array.isArray(rawOffers)
-    ? rawOffers.filter((item) => item && isStrictTitleMatch(item.title, q))
-    : [];
+  const offers = await fetchStoreOffers(store, q);
   cache.set(key, { at: Date.now(), offers });
-  return sendJson(res, 200, { offers, cached: false, ver: RELAY_VERSION });
+  return sendJson(res, 200, {
+    offers,
+    cached: false,
+    ver: RELAY_VERSION
+  });
 });
 
 server.listen(PORT, () => {
   console.log(`Loot relay listening on port ${PORT} (${RELAY_VERSION})`);
+  syncPool().catch(() => {});
 });
