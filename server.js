@@ -1,7 +1,7 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v20-live-fetcher";
+const VER = "v21-strict-match";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -9,14 +9,25 @@ const FALLBACK_USD_TRY = 50.74;
 const FALLBACK_EUR_TRY = 55.68;
 
 const QUERIES = [
-  "Witcher",
-  "Cyberpunk",
+  "Cyberpunk 2077",
+  "Red Dead Redemption 2",
+  "The Witcher 3: Wild Hunt",
   "Hades",
   "Baldur's Gate 3",
   "Elden Ring",
-  "Red Dead Redemption 2",
   "Clair Obscur: Expedition 33"
 ];
+
+const STOP_WORDS = new Set(["the", "of", "and", "a", "an", "for", "to", "in", "on", "at"]);
+
+const BLOCKED_WORDS = new Set([
+  "hentai", "hacker", "deadrock", "simulator", "sim", "tycoon", "manager",
+  "wallpaper", "wallpapers", "theme", "avatar", "avatars", "soundtrack", "ost",
+  "artbook", "demo", "playtest", "beta", "dlc", "expansion", "season", "pass",
+  "upgrade", "pack", "bundle", "collection", "kombat", "phantom", "liberty",
+  "witcher 1", "witcher 2", "red dead redemption 1", "red dead revolver",
+  "cyberpunk 2020", "cyberpunk red"
+]);
 
 const cache = new Map();
 
@@ -26,31 +37,55 @@ function norm(s) {
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
     .toLowerCase()
+    .replace(/['’]/g, "")
     .replace(/[^a-z0-9\s]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-function isBadTitle(query, found) {
-  const q = norm(query);
-  const f = norm(found);
-  if (!q || !f) return true;
-  const banned = [
-    "dlc", "expansion", "season pass", "soundtrack", "ost", "artbook",
-    "upgrade", "pack", "bundle", "collection", "phantom liberty", "kombat pack"
-  ];
-  return banned.some((w) => f.includes(w) && !q.includes(w));
+function coreTokens(text) {
+  return norm(text)
+    .split(" ")
+    .filter((t) => t && !STOP_WORDS.has(t));
 }
 
-function matchesGame(query, found) {
-  const qTokens = norm(query).split(" ").filter((t) => t.length >= 2);
+function isExactOrCoreGameMatch(query, found) {
+  const qNorm = norm(query);
   const fNorm = norm(found);
-  if (!qTokens.length || !fNorm) return false;
-  if (isBadTitle(query, found)) return false;
-  return qTokens.every((tok) => fNorm.includes(tok));
+  if (!qNorm || !fNorm) return false;
+
+  const qTokens = coreTokens(query);
+  const fTokens = coreTokens(found);
+  if (!qTokens.length || !fTokens.length) return false;
+
+  // Her bir sorgu kelimesi bulunan başlıkta birebir kelime olarak olmalı
+  for (const qt of qTokens) {
+    if (!fTokens.includes(qt)) return false;
+  }
+
+  // Bulunan başlıktaki fazladan kelimeleri kontrol et
+  const allowedExtras = new Set([
+    "edition", "standard", "game", "year", "goty", "complete", "definitive",
+    "ultimate", "deluxe", "royal", "gold", "legendary", "premium", "enhanced",
+    "remastered", "pc", "windows", "tr", "global", "base"
+  ]);
+
+  for (const ft of fTokens) {
+    if (qTokens.includes(ft)) continue;
+    if (BLOCKED_WORDS.has(ft)) return false;
+    if (!allowedExtras.has(ft)) return false;
+  }
+
+  // Sayı uyuşmazlığı varsa reddet (ör: 2077 ile 2020, 3 ile 2, 2 ile 1)
+  const qNums = qTokens.filter((t) => /^\d+$/.test(t));
+  const fNums = fTokens.filter((t) => /^\d+$/.test(t));
+  if (qNums.some((n) => !fNums.includes(n))) return false;
+  if (fNums.some((n) => !qNums.includes(n))) return false;
+
+  return true;
 }
 
-async function fetchJson(url, headers = {}, timeoutMs = 7000) {
+async function fetchJson(url, headers = {}, timeoutMs = 7500) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -83,7 +118,7 @@ async function getFxRates() {
   return val;
 }
 
-function buildOffer({ s, title, currency, amount, origAmount, d, url, fx }) {
+function buildOffer({ s, title, currency, amount, origAmount, url, fx }) {
   if (!Number.isFinite(amount) || amount < 0) return null;
   const cur = String(currency || "USD").toUpperCase();
   let tl, usd;
@@ -100,12 +135,10 @@ function buildOffer({ s, title, currency, amount, origAmount, d, url, fx }) {
     return null;
   }
 
-  const calcDisc =
-    Number.isFinite(Number(d)) && Number(d) > 0
-      ? Math.round(Number(d))
-      : Number.isFinite(origAmount) && origAmount > 0 && amount < origAmount
-        ? Math.round(((origAmount - amount) / origAmount) * 100)
-        : 0;
+  const disc =
+    Number.isFinite(origAmount) && origAmount > 0 && amount < origAmount
+      ? Math.round(((origAmount - amount) / origAmount) * 100)
+      : 0;
 
   return {
     s,
@@ -114,111 +147,152 @@ function buildOffer({ s, title, currency, amount, origAmount, d, url, fx }) {
     tl: Number(tl.toFixed(2)),
     usd: Number(usd.toFixed(2)),
     eur: Number((tl / fx.eurTry).toFixed(2)),
-    d: calcDisc,
+    d: disc,
     url
   };
 }
 
+function candidateQueries(q) {
+  const cleaned = String(q || "")
+    .replace(/^(the|a|an)\s+/i, "")
+    .replace(/[:–—-].*$/, "")
+    .trim();
+  return Array.from(new Set([q, cleaned].filter((x) => x && x.length >= 2)));
+}
+
 async function querySteam(q, fx) {
-  const data = await fetchJson(
-    "https://store.steampowered.com/api/storesearch/?l=turkish&cc=TR&term=" + encodeURIComponent(q)
-  );
-  const items = Array.isArray(data?.items) ? data.items : [];
-  const list = items
-    .filter((it) => it?.price && matchesGame(q, it.name))
-    .map((it) =>
-      buildOffer({
-        s: "steam",
-        title: `${it.name} • Steam`,
-        currency: it.price.currency || "USD",
-        amount: Number(it.price.final) / 100,
-        origAmount: Number(it.price.initial) / 100,
-        url: `https://store.steampowered.com/app/${it.id}/`,
-        fx
-      })
-    )
-    .filter(Boolean)
-    .sort((a, b) => a.tl - b.tl);
-  return list.slice(0, 1);
+  for (const term of candidateQueries(q)) {
+    const data = await fetchJson(
+      "https://store.steampowered.com/api/storesearch/?l=turkish&cc=TR&term=" + encodeURIComponent(term)
+    );
+    const items = Array.isArray(data?.items) ? data.items : [];
+    const offers = items
+      .filter((it) => it?.price && isExactOrCoreGameMatch(q, it.name))
+      .map((it) =>
+        buildOffer({
+          s: "steam",
+          title: `${it.name} • Steam`,
+          currency: it.price.currency || "USD",
+          amount: Number(it.price.final) / 100,
+          origAmount: Number(it.price.initial) / 100,
+          url: `https://store.steampowered.com/app/${it.id}/`,
+          fx
+        })
+      )
+      .filter(Boolean)
+      .sort((a, b) => a.tl - b.tl);
+    if (offers.length) return offers.slice(0, 1);
+  }
+  return [];
 }
 
 async function queryXbox(q, fx) {
-  const auto = await fetchJson(
-    "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest?market=TR&languages=tr-TR&productFamilyNames=Games&query=" +
-      encodeURIComponent(q)
-  );
-  const ids = Array.from(
-    new Set(
-      (auto?.Results || [])
-        .flatMap((r) => r.Products || [])
-        .filter((p) => p?.ProductId && matchesGame(q, p.Title))
-        .map((p) => p.ProductId)
-    )
-  ).slice(0, 8);
-  if (!ids.length) return [];
+  for (const term of candidateQueries(q)) {
+    const auto = await fetchJson(
+      "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest?market=TR&languages=tr-TR&productFamilyNames=Games&query=" +
+        encodeURIComponent(term)
+    );
+    const ids = Array.from(
+      new Set(
+        (auto?.Results || [])
+          .flatMap((r) => r.Products || [])
+          .filter((p) => p?.ProductId && isExactOrCoreGameMatch(q, p.Title))
+          .map((p) => p.ProductId)
+      )
+    ).slice(0, 8);
+    if (!ids.length) continue;
 
-  const det = await fetchJson(
-    "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=" +
-      encodeURIComponent(ids.join(",")) +
-      "&market=TR&languages=tr-TR"
-  );
-  const offers = [];
-  for (const prod of det?.Products || []) {
-    const title = prod?.LocalizedProperties?.[0]?.ProductTitle || q;
-    if (!matchesGame(q, title)) continue;
-    for (const sku of prod?.DisplaySkuAvailabilities || []) {
-      for (const av of sku?.Availabilities || []) {
-        const plats = av?.Conditions?.ClientConditions?.AllowedPlatforms || [];
-        const isPc = plats.some((pl) => pl.PlatformName === "Windows.Desktop");
-        const price = av?.OrderManagementData?.Price;
-        if (!isPc || !price || av.RemediationRequired || !(av.Actions || []).includes("Purchase")) continue;
-        const off = buildOffer({
-          s: "xbox",
-          title: `${title} • Xbox PC`,
-          currency: price.CurrencyCode || "TRY",
-          amount: Number(price.ListPrice),
-          origAmount: Number(price.MSRP),
-          url: `https://www.xbox.com/tr-TR/games/store/oyun/${encodeURIComponent(prod.ProductId)}`,
-          fx
-        });
-        if (off) offers.push(off);
+    const det = await fetchJson(
+      "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=" +
+        encodeURIComponent(ids.join(",")) +
+        "&market=TR&languages=tr-TR"
+    );
+    const offers = [];
+    for (const prod of det?.Products || []) {
+      const title = prod?.LocalizedProperties?.[0]?.ProductTitle || q;
+      if (!isExactOrCoreGameMatch(q, title)) continue;
+      for (const sku of prod?.DisplaySkuAvailabilities || []) {
+        for (const av of sku?.Availabilities || []) {
+          const plats = av?.Conditions?.ClientConditions?.AllowedPlatforms || [];
+          const isPc = plats.some((pl) => pl.PlatformName === "Windows.Desktop");
+          const price = av?.OrderManagementData?.Price;
+          if (!isPc || !price || av.RemediationRequired || !(av.Actions || []).includes("Purchase")) continue;
+          const off = buildOffer({
+            s: "xbox",
+            title: `${title} • Xbox PC`,
+            currency: price.CurrencyCode || "TRY",
+            amount: Number(price.ListPrice),
+            origAmount: Number(price.MSRP),
+            url: `https://www.xbox.com/tr-TR/games/store/oyun/${encodeURIComponent(prod.ProductId)}`,
+            fx
+          });
+          if (off) offers.push(off);
+        }
       }
     }
+    offers.sort((a, b) => a.tl - b.tl);
+    if (offers.length) return offers.slice(0, 1);
   }
-  offers.sort((a, b) => a.tl - b.tl);
-  return offers.slice(0, 1);
+  return [];
+}
+
+function parseMoneyNumber(raw) {
+  if (raw == null) return NaN;
+  const s = String(raw).replace(/[^\d.,-]/g, "").trim();
+  if (!s) return NaN;
+  if (s.includes(",") && s.includes(".")) {
+    const lastComma = s.lastIndexOf(",");
+    const lastDot = s.lastIndexOf(".");
+    return Number(lastComma > lastDot ? s.replace(/\./g, "").replace(",", ".") : s.replace(/,/g, ""));
+  }
+  if (s.includes(",")) {
+    const parts = s.split(",");
+    return Number(parts[parts.length - 1].length <= 2 ? s.replace(",", ".") : s.replace(/,/g, ""));
+  }
+  return Number(s);
 }
 
 async function queryGog(q, fx) {
-  const data = await fetchJson(
-    "https://catalog.gog.com/v1/catalog?limit=15&order=desc:score&productType=in:game&query=" +
-      encodeURIComponent(q) +
-      "&country=TR&currency=TRY&locale=en-US"
-  );
-  const prods = Array.isArray(data?.products) ? data.products : [];
-  const offers = prods
-    .filter((p) => p?.title && matchesGame(q, p.title))
-    .map((p) => {
-      const price = p.price || {};
-      const rawFinal = String(price.finalAmount ?? price.final ?? "");
-      const rawBase = String(price.baseAmount ?? price.base ?? "");
-      const amount = Number(rawFinal.replace(/[^\d.,-]/g, "").replace(",", "."));
-      const orig = Number(rawBase.replace(/[^\d.,-]/g, "").replace(",", "."));
-      const currency = price.currency || (rawFinal.includes("₺") ? "TRY" : "USD");
-      const slug = p.slug ? `https://www.gog.com/en/game/${encodeURIComponent(p.slug)}` : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`;
-      return buildOffer({
-        s: "gog",
-        title: `${p.title} • GOG`,
-        currency,
-        amount,
-        origAmount: orig,
-        url: slug,
-        fx
-      });
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.tl - b.tl);
-  return offers.slice(0, 1);
+  for (const term of candidateQueries(q)) {
+    const urls = [
+      "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=" +
+        encodeURIComponent(term) +
+        "&country=TR&currency=TRY&locale=en-US",
+      "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=" +
+        encodeURIComponent(term) +
+        "&country=US&currency=USD&locale=en-US"
+    ];
+    for (const u of urls) {
+      const data = await fetchJson(u);
+      const prods = Array.isArray(data?.products) ? data.products : [];
+      const offers = prods
+        .filter((p) => p?.title && isExactOrCoreGameMatch(q, p.title))
+        .map((p) => {
+          const price = p.price || {};
+          const rawFinal = String(price.finalAmount ?? price.final ?? "");
+          const rawBase = String(price.baseAmount ?? price.base ?? "");
+          const amount = parseMoneyNumber(rawFinal);
+          const orig = parseMoneyNumber(rawBase);
+          const currency = price.currency || (rawFinal.includes("₺") ? "TRY" : "USD");
+          const slug = p.slug
+            ? `https://www.gog.com/en/game/${encodeURIComponent(p.slug)}`
+            : `https://www.gog.com/en/games?query=${encodeURIComponent(term)}`;
+          return buildOffer({
+            s: "gog",
+            title: `${p.title} • GOG`,
+            currency,
+            amount,
+            origAmount: orig,
+            url: slug,
+            fx
+          });
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.tl - b.tl);
+      if (offers.length) return offers.slice(0, 1);
+    }
+  }
+  return [];
 }
 
 async function queryEpic(q, fx) {
@@ -226,57 +300,60 @@ async function queryEpic(q, fx) {
     "7d54399ad8b8b5538bc2d93ee66b07014432b5488945cda35fe0b1fc70eea83a",
     "6b0541b5d972785562956192030c015984341572592169648604986214072984"
   ];
-  let elements = [];
-  for (const sha256Hash of hashes) {
-    const vars = {
-      allowCountries: "US",
-      category: "games/edition/base|software/game|games/edition",
-      count: 20,
-      country: "US",
-      keywords: q,
-      locale: "en-US",
-      sortBy: "relevancy",
-      sortDir: "DESC",
-      withPrice: true
-    };
-    const u =
-      "https://store.epicgames.com/graphql?operationName=searchStoreQuery&variables=" +
-      encodeURIComponent(JSON.stringify(vars)) +
-      "&extensions=" +
-      encodeURIComponent(JSON.stringify({ persistedQuery: { version: 1, sha256Hash } }));
-    const data = await fetchJson(u, { Origin: "https://store.epicgames.com", Referer: "https://store.epicgames.com/" });
-    const list = data?.data?.Catalog?.searchStore?.elements;
-    if (Array.isArray(list) && list.length) {
-      elements = list;
-      break;
+  for (const term of candidateQueries(q)) {
+    for (const sha256Hash of hashes) {
+      const vars = {
+        allowCountries: "US",
+        category: "games/edition/base|software/game|games/edition",
+        count: 25,
+        country: "US",
+        keywords: term,
+        locale: "en-US",
+        sortBy: "relevancy",
+        sortDir: "DESC",
+        withPrice: true
+      };
+      const u =
+        "https://store.epicgames.com/graphql?operationName=searchStoreQuery&variables=" +
+        encodeURIComponent(JSON.stringify(vars)) +
+        "&extensions=" +
+        encodeURIComponent(JSON.stringify({ persistedQuery: { version: 1, sha256Hash } }));
+      const data = await fetchJson(u, {
+        Origin: "https://store.epicgames.com",
+        Referer: "https://store.epicgames.com/"
+      });
+      const list = data?.data?.Catalog?.searchStore?.elements;
+      if (!Array.isArray(list) || !list.length) continue;
+
+      const offers = list
+        .filter((el) => el?.title && el?.price?.totalPrice && isExactOrCoreGameMatch(q, el.title))
+        .map((el) => {
+          const tp = el.price.totalPrice;
+          const slug =
+            el.catalogNs?.mappings?.[0]?.pageSlug ||
+            el.offerMappings?.[0]?.pageSlug ||
+            el.productSlug ||
+            el.urlSlug;
+          const url =
+            slug && slug !== "[]"
+              ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(String(slug).replace(/\/home$/, ""))}`
+              : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(term)}`;
+          return buildOffer({
+            s: "epic",
+            title: `${el.title} • Epic`,
+            currency: tp.currencyCode || "USD",
+            amount: Number(tp.discountPrice) / 100,
+            origAmount: Number(tp.originalPrice) / 100,
+            url,
+            fx
+          });
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.tl - b.tl);
+      if (offers.length) return offers.slice(0, 1);
     }
   }
-  const offers = elements
-    .filter((el) => el?.title && el?.price?.totalPrice && matchesGame(q, el.title))
-    .map((el) => {
-      const tp = el.price.totalPrice;
-      const slug =
-        el.catalogNs?.mappings?.[0]?.pageSlug ||
-        el.offerMappings?.[0]?.pageSlug ||
-        el.productSlug ||
-        el.urlSlug;
-      const url =
-        slug && slug !== "[]"
-          ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(String(slug).replace(/\/home$/, ""))}`
-          : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(q)}`;
-      return buildOffer({
-        s: "epic",
-        title: `${el.title} • Epic`,
-        currency: tp.currencyCode || "USD",
-        amount: Number(tp.discountPrice) / 100,
-        origAmount: Number(tp.originalPrice) / 100,
-        url,
-        fx
-      });
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.tl - b.tl);
-  return offers.slice(0, 1);
+  return [];
 }
 
 async function getStoreOffers(store, q) {
