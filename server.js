@@ -4,7 +4,7 @@ const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const POOL_REFRESH_MS = 15 * 60 * 1000;
-const RELAY_VERSION = "v11-live-pool-prices";
+const RELAY_VERSION = "v12-pool-populated";
 
 const SEED_QUERIES = [
   "Witcher",
@@ -23,7 +23,11 @@ const cache = new Map();
 const pool = new Map();
 let lastPoolSyncAt = null;
 let poolSyncInFlight = false;
-let resolvedStores = { epicStoreIds: ["25"], gogStoreIds: ["31"], allStores: [] };
+let resolvedStores = {
+  epicStoreIds: ["25"],
+  gogStoreIds: ["31"],
+  allStores: []
+};
 
 const HEADERS = {
   "User-Agent":
@@ -63,7 +67,7 @@ function isStrictTitleMatch(title, q) {
 
 async function fetchJson(url, options = {}) {
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 9000);
+  const t = setTimeout(() => ctl.abort(), 9500);
   try {
     const r = await fetch(url, {
       ...options,
@@ -85,8 +89,8 @@ async function refreshStoreIds() {
   });
   if (!Array.isArray(stores) || stores.length === 0) return resolvedStores;
 
-  const epicIds = [];
-  const gogIds = [];
+  const epicIds = ["25"];
+  const gogIds = ["31"];
   const compactList = [];
 
   for (const s of stores) {
@@ -95,12 +99,9 @@ async function refreshStoreIds() {
     const name = String(s.storeName || "");
     const low = name.toLowerCase();
     compactList.push({ storeID: id, storeName: name, isActive: s.isActive });
-    if (low.includes("epic")) epicIds.push(id);
-    if (low.includes("gog")) gogIds.push(id);
+    if (low.includes("epic") && !epicIds.includes(id)) epicIds.push(id);
+    if (low.includes("gog") && !gogIds.includes(id)) gogIds.push(id);
   }
-
-  if (epicIds.length === 0) epicIds.push("25");
-  if (gogIds.length === 0) gogIds.push("31");
 
   resolvedStores = {
     epicStoreIds: epicIds,
@@ -114,7 +115,7 @@ async function queryCheapSharkDealsByStore(storeIds, storeCode, labelSuffix, q) 
   const idsParam = Array.from(new Set(storeIds)).join(",");
   const dealsUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=${encodeURIComponent(
     idsParam
-  )}&title=${encodeURIComponent(q)}&pageSize=20`;
+  )}&title=${encodeURIComponent(q)}&pageSize=25`;
 
   const deals = await fetchJson(dealsUrl, {
     headers: { Referer: "https://www.cheapshark.com/" }
@@ -140,6 +141,7 @@ async function queryCheapSharkDealsByStore(storeIds, storeCode, labelSuffix, q) 
       s: storeCode,
       title: `${title} • ${labelSuffix}`,
       usd: disc,
+      tl: Number((disc * 35).toFixed(2)),
       normalUsd: Number.isFinite(orig) && orig > 0 ? orig : undefined,
       fxMode: "usd-fx",
       d: savingsPct,
@@ -205,6 +207,7 @@ async function queryCheapSharkGamesFallback(storeIds, storeCode, labelSuffix, q)
       s: storeCode,
       title: `${gameTitle} • ${labelSuffix}`,
       usd: disc,
+      tl: Number((disc * 35).toFixed(2)),
       normalUsd: Number.isFinite(orig) && orig > 0 ? orig : undefined,
       fxMode: "usd-fx",
       d:
@@ -223,10 +226,7 @@ async function queryCheapSharkGamesFallback(storeIds, storeCode, labelSuffix, q)
 }
 
 async function queryStore(store, q) {
-  if (
-    !resolvedStores.allStores ||
-    resolvedStores.allStores.length === 0
-  ) {
+  if (!resolvedStores.allStores || resolvedStores.allStores.length === 0) {
     await refreshStoreIds();
   }
 
@@ -312,14 +312,28 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  if (url.pathname === "/stores") {
+  if (url.pathname === "/debug-prices") {
+    const q = (url.searchParams.get("q") || "Witcher").trim().slice(0, 100);
     await refreshStoreIds();
+    const rawDeals = await fetchJson(
+      `https://www.cheapshark.com/api/1.0/deals?title=${encodeURIComponent(
+        q
+      )}&pageSize=15`,
+      { headers: { Referer: "https://www.cheapshark.com/" } }
+    );
     return sendJson(res, 200, {
-      ok: true,
       ver: RELAY_VERSION,
+      q,
       epicStoreIds: resolvedStores.epicStoreIds,
       gogStoreIds: resolvedStores.gogStoreIds,
-      stores: resolvedStores.allStores
+      dealsSample: Array.isArray(rawDeals)
+        ? rawDeals.slice(0, 5).map((d) => ({
+            title: d.title,
+            storeID: d.storeID,
+            salePrice: d.salePrice,
+            normalPrice: d.normalPrice
+          }))
+        : []
     });
   }
 
