@@ -1,7 +1,7 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v22-gog-epic-fix";
+const VER = "v23-hybrid-ready";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -82,7 +82,7 @@ function isExactOrCoreGameMatch(query, found) {
   return true;
 }
 
-async function fetchJson(url, headers = {}, timeoutMs = 7500) {
+async function fetchText(url, headers = {}, timeoutMs = 7500) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -90,17 +90,27 @@ async function fetchJson(url, headers = {}, timeoutMs = 7500) {
       signal: ctl.signal,
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "application/json, text/html, */*",
         "Accept-Language": "en-US,en;q=0.9,tr-TR;q=0.8,tr;q=0.7",
         ...headers
       }
     });
     if (!res.ok) return null;
-    return await res.json();
+    return await res.text();
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function fetchJson(url, headers = {}, timeoutMs = 7500) {
+  const txt = await fetchText(url, headers, timeoutMs);
+  if (!txt) return null;
+  try {
+    return JSON.parse(txt);
+  } catch {
+    return null;
   }
 }
 
@@ -383,34 +393,6 @@ async function queryEpic(q, fx) {
             el.offerMappings?.[0]?.pageSlug ||
             el.productSlug ||
             el.urlSlug;
-          const url =
-            slug && slug !== "[]"
-              ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(String(slug).replace(/\/home$/, ""))}`
-              : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(term)}`;
-          return buildOffer({
-            s: "epic",
-            title: `${el.title} • Epic`,
-            currency: tp.currencyCode || "USD",
-            amount: Number(tp.discountPrice) / 100,
-            origAmount: Number(tp.originalPrice) / 100,
-            url,
-            fx
-          });
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.tl - b.tl);
-      if (offers.length) return offers.slice(0, 1);
-    }
-
-    const promo = await fetchJson(
-      "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"
-    );
-    const promoList = epicElementsFromData(promo).filter((el) => el?.title && el?.price?.totalPrice && isExactOrCoreGameMatch(q, el.title));
-    if (promoList.length) {
-      const offers = promoList
-        .map((el) => {
-          const tp = el.price.totalPrice;
-          const slug = el.productSlug || el.urlSlug;
           const url =
             slug && slug !== "[]"
               ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(String(slug).replace(/\/home$/, ""))}`
