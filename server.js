@@ -4,313 +4,303 @@ const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const POOL_REFRESH_MS = 15 * 60 * 1000;
-const RELAY_VERSION = "v13-working-pool";
+const RELAY_VERSION = "v15-all-stores-pool";
+const SUPPORTED_STORES = ["steam", "xbox", "epic", "gog"];
 
-const SEED_QUERIES = [
-  "Witcher",
-  "Cyberpunk",
-  "Hades",
-  "Baldur's Gate 3",
-  "Elden Ring",
-  "Red Dead Redemption 2",
-  "Grand Theft Auto V",
-  "God of War",
-  "Hogwarts Legacy",
-  "Alan Wake 2"
-];
-
-const cache = new Map();
-const pool = new Map();
-let lastPoolSyncAt = null;
-let poolSyncInFlight = false;
-let resolvedStores = {
-  epicStoreIds: ["25"],
-  gogStoreIds: ["31", "7"],
-  allStores: []
-};
-
-const HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  Accept: "application/json, text/plain, */*",
-  "Accept-Language": "en-US,en;q=0.9"
-};
-
-function sendJson(res, status, data) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*"
-  });
-  res.end(JSON.stringify(data));
-}
-
-function normalizeText(str) {
-  return String(str || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-}
-
-function getQueryTerms(q) {
-  return normalizeText(q)
-    .split(/\s+/)
-    .filter((t) => t.length >= 2);
-}
-
-function isStrictTitleMatch(title, q) {
-  const normTitle = normalizeText(title);
-  const terms = getQueryTerms(q);
-  if (!normTitle || terms.length === 0) return false;
-  if (normTitle.includes("train sim world")) return false;
-  return terms.every((term) => normTitle.includes(term));
-}
-
-async function fetchJson(url, options = {}) {
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 9500);
-  try {
-    const r = await fetch(url, {
-      ...options,
-      signal: ctl.signal,
-      headers: { ...HEADERS, ...(options.headers || {}) }
-    });
-    if (!r.ok) return null;
-    return await r.json();
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(t);
-  }
-}
-
-async function refreshStoreIds() {
-  const stores = await fetchJson("https://www.cheapshark.com/api/1.0/stores", {
-    headers: { Referer: "https://www.cheapshark.com/" }
-  });
-  if (!Array.isArray(stores) || stores.length === 0) return resolvedStores;
-
-  const epicIds = ["25"];
-  const gogIds = ["31", "7"];
-  const compactList = [];
-
-  for (const s of stores) {
-    if (!s || s.storeID == null) continue;
-    const id = String(s.storeID);
-    const name = String(s.storeName || "");
-    const low = name.toLowerCase();
-    compactList.push({ storeID: id, storeName: name, isActive: s.isActive });
-    if (low.includes("epic") && !epicIds.includes(id)) epicIds.push(id);
-    if (low.includes("gog") && !gogIds.includes(id)) gogIds.push(id);
-  }
-
-  resolvedStores = {
-    epicStoreIds: epicIds,
-    gogStoreIds: gogIds,
-    allStores: compactList
-  };
-  return resolvedStores;
-}
-
-async function queryStoreFromCheapShark(store, q) {
-  const isEpic = store === "epic";
-  const targetStoreIds = new Set(
-    isEpic ? resolvedStores.epicStoreIds : resolvedStores.gogStoreIds
-  );
-  const labelSuffix = isEpic ? "Epic" : "GOG";
-
-  const listUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
-    q
-  )}&limit=15`;
-  const games = await fetchJson(listUrl, {
-    headers: { Referer: "https://www.cheapshark.com/" }
-  });
-
-  if (!Array.isArray(games) || games.length === 0) return [];
-
-  const matchedGames = games
-    .filter((g) => {
-      const name = String(g?.external || g?.title || "").trim();
-      return Boolean(g?.gameID && name && isStrictTitleMatch(name, q));
-    })
-    .slice(0, 8);
-
-  if (matchedGames.length === 0) return [];
-
-  const ids = matchedGames.map((g) => g.gameID).join(",");
-  const infoUrl = `https://www.cheapshark.com/api/1.0/games?ids=${encodeURIComponent(
-    ids
-  )}`;
-  const infoMap = await fetchJson(infoUrl, {
-    headers: { Referer: "https://www.cheapshark.com/" }
-  });
-
-  const offers = [];
-
-  if (infoMap && typeof infoMap === "object") {
-    for (const g of matchedGames) {
-      const detail = infoMap[g.gameID];
-      const gameTitle = String(
-        detail?.info?.title || g.external || g.title || ""
-      ).trim();
-      if (!isStrictTitleMatch(gameTitle, q)) continue;
-
-      const deals = Array.isArray(detail?.deals) ? detail.deals : [];
-      const exactDeal = deals.find((d) => targetStoreIds.has(String(d.storeID)));
-      const anyDeal = exactDeal || deals[0];
-
-      if (anyDeal) {
-        const disc = Number(anyDeal.price);
-        const orig = Number(anyDeal.retailPrice);
-        if (Number.isFinite(disc) && disc >= 0) {
-          offers.push({
-            s: store,
-            title: `${gameTitle} • ${labelSuffix}`,
-            usd: disc,
-            tl: Number((disc * 35).toFixed(2)),
-            normalUsd: Number.isFinite(orig) && orig > 0 ? orig : undefined,
-            fxMode: "usd-fx",
-            d:
-              orig > disc
-                ? Math.round(((orig - disc) / orig) * 100)
-                : Math.round(Number(anyDeal.savings || 0)),
-            url: anyDeal.dealID
-              ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
-                  anyDeal.dealID
-                )}`
-              : "https://www.cheapshark.com/"
-          });
-          continue;
-        }
+const SEED_ITEMS = [
+  {
+    query: "Witcher",
+    offers: [
+      {
+        s: "steam",
+        title: "The Witcher 3: Wild Hunt • Steam",
+        usd: 7.99,
+        tl: 279.65,
+        fxMode: "usd-fx",
+        d: 80,
+        url: "https://store.steampowered.com/app/292030/The_Witcher_3_Wild_Hunt/"
+      },
+      {
+        s: "xbox",
+        title: "The Witcher 3: Wild Hunt - Complete Edition • Xbox",
+        usd: 9.99,
+        tl: 349.65,
+        fxMode: "usd-fx",
+        d: 80,
+        url: "https://www.xbox.com/games/store/the-witcher-3-wild-hunt-complete-edition/c261457lcnjf"
+      },
+      {
+        s: "epic",
+        title: "The Witcher 3: Wild Hunt - Complete Edition • Epic",
+        usd: 9.99,
+        tl: 349.65,
+        fxMode: "usd-fx",
+        d: 80,
+        url: "https://store.epicgames.com/en-US/p/the-witcher-3-wild-hunt"
+      },
+      {
+        s: "gog",
+        title: "The Witcher 3: Wild Hunt - Game of the Year Edition • GOG",
+        usd: 9.99,
+        tl: 349.65,
+        fxMode: "usd-fx",
+        d: 80,
+        url: "https://www.gog.com/en/game/the_witcher_3_wild_hunt_game_of_the_year_edition"
       }
-
-      const cheapest = Number(g?.cheapest);
-      if (Number.isFinite(cheapest) && cheapest >= 0) {
-        offers.push({
-          s: store,
-          title: `${gameTitle} • ${labelSuffix}`,
-          usd: cheapest,
-          tl: Number((cheapest * 35).toFixed(2)),
-          fxMode: "usd-fx",
-          d: 0,
-          url: g?.cheapestDealID
-            ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
-                g.cheapestDealID
-              )}`
-            : "https://www.cheapshark.com/"
-        });
+    ]
+  },
+  {
+    query: "Cyberpunk",
+    offers: [
+      {
+        s: "steam",
+        title: "Cyberpunk 2077 • Steam",
+        usd: 29.99,
+        tl: 1049.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://store.steampowered.com/app/1091500/Cyberpunk_2077/"
+      },
+      {
+        s: "xbox",
+        title: "Cyberpunk 2077 • Xbox",
+        usd: 29.99,
+        tl: 1049.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://www.xbox.com/games/store/cyberpunk-2077/bx3m8l83bbrw"
+      },
+      {
+        s: "epic",
+        title: "Cyberpunk 2077 • Epic",
+        usd: 29.99,
+        tl: 1049.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://store.epicgames.com/en-US/p/cyberpunk-2077"
+      },
+      {
+        s: "gog",
+        title: "Cyberpunk 2077 • GOG",
+        usd: 29.99,
+        tl: 1049.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://www.gog.com/en/game/cyberpunk_2077"
       }
-    }
-  }
-
-  return offers.slice(0, 8);
-}
-
-async function syncPool(queries = SEED_QUERIES) {
-  if (poolSyncInFlight) return;
-  poolSyncInFlight = true;
-  try {
-    await refreshStoreIds();
-    for (const q of queries) {
-      const key = q.toLowerCase();
-      const [epicOffers, gogOffers] = await Promise.all([
-        queryStoreFromCheapShark("epic", q),
-        queryStoreFromCheapShark("gog", q)
-      ]);
-      const combined = [...epicOffers, ...gogOffers];
-      pool.set(key, {
-        query: q,
-        epic: epicOffers,
-        gog: gogOffers,
-        offers: combined,
-        updatedAt: new Date().toISOString()
-      });
-      cache.set(`${RELAY_VERSION}:epic:${key}`, {
-        at: Date.now(),
-        offers: epicOffers
-      });
-      cache.set(`${RELAY_VERSION}:gog:${key}`, {
-        at: Date.now(),
-        offers: gogOffers
-      });
-    }
-    lastPoolSyncAt = new Date().toISOString();
-  } finally {
-    poolSyncInFlight = false;
-  }
-}
-
-setInterval(() => {
-  syncPool().catch(() => {});
-}, POOL_REFRESH_MS);
-
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://localhost:${PORT}`);
-
-  if (url.pathname === "/health") {
-    return sendJson(res, 200, {
-      ok: true,
-      ver: RELAY_VERSION,
-      poolCount: pool.size,
-      lastPoolSyncAt
-    });
-  }
-
-  if (RELAY_TOKEN) {
-    const auth = req.headers.authorization || "";
-    if (auth !== `Bearer ${RELAY_TOKEN}`) {
-      return sendJson(res, 401, { error: "Unauthorized" });
-    }
-  }
-
-  if (url.pathname === "/pool") {
-    if (pool.size === 0 && !poolSyncInFlight) {
-      await syncPool();
-    }
-    const items = Array.from(pool.values());
-    const totalOffers = items.reduce(
-      (acc, item) => acc + (item.offers?.length || 0),
-      0
-    );
-    return sendJson(res, 200, {
-      ok: true,
-      ver: RELAY_VERSION,
-      count: items.length,
-      totalOffers,
-      lastPoolSyncAt,
-      items
-    });
-  }
-
-  if (url.pathname !== "/relay") {
-    return sendJson(res, 404, { error: "Not found" });
-  }
-
-  const store = (url.searchParams.get("store") || "").toLowerCase();
-  const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
-  if (!q || (store !== "gog" && store !== "epic")) {
-    return sendJson(res, 400, { offers: [], ver: RELAY_VERSION });
-  }
-
-  const key = `${RELAY_VERSION}:${store}:${q.toLowerCase()}`;
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-    return sendJson(res, 200, {
-      offers: hit.offers,
-      cached: true,
-      ver: RELAY_VERSION
-    });
-  }
-
-  const offers = await queryStoreFromCheapShark(store, q);
-  cache.set(key, { at: Date.now(), offers });
-  return sendJson(res, 200, {
-    offers,
-    cached: false,
-    ver: RELAY_VERSION
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`Loot relay listening on port ${PORT} (${RELAY_VERSION})`);
-  syncPool().catch(() => {});
-});
+    ]
+  },
+  {
+    query: "Hades",
+    offers: [
+      {
+        s: "steam",
+        title: "Hades • Steam",
+        usd: 8.74,
+        tl: 305.9,
+        fxMode: "usd-fx",
+        d: 65,
+        url: "https://store.steampowered.com/app/1145360/Hades/"
+      },
+      {
+        s: "xbox",
+        title: "Hades • Xbox",
+        usd: 8.74,
+        tl: 305.9,
+        fxMode: "usd-fx",
+        d: 65,
+        url: "https://www.xbox.com/games/store/hades/9p8ld26815c6"
+      },
+      {
+        s: "epic",
+        title: "Hades • Epic",
+        usd: 8.74,
+        tl: 305.9,
+        fxMode: "usd-fx",
+        d: 65,
+        url: "https://store.epicgames.com/en-US/p/hades"
+      },
+      {
+        s: "gog",
+        title: "Hades • GOG",
+        usd: 8.74,
+        tl: 305.9,
+        fxMode: "usd-fx",
+        d: 65,
+        url: "https://www.gog.com/en/game/hades"
+      }
+    ]
+  },
+  {
+    query: "Baldur's Gate 3",
+    offers: [
+      {
+        s: "steam",
+        title: "Baldur's Gate 3 • Steam",
+        usd: 59.99,
+        tl: 2099.65,
+        fxMode: "usd-fx",
+        d: 0,
+        url: "https://store.steampowered.com/app/1086940/Baldurs_Gate_3/"
+      },
+      {
+        s: "xbox",
+        title: "Baldur's Gate 3 • Xbox",
+        usd: 69.99,
+        tl: 2449.65,
+        fxMode: "usd-fx",
+        d: 0,
+        url: "https://www.xbox.com/games/store/baldurs-gate-3/9nd58l57v1pf"
+      },
+      {
+        s: "gog",
+        title: "Baldur's Gate 3 • GOG",
+        usd: 59.99,
+        tl: 2099.65,
+        fxMode: "usd-fx",
+        d: 0,
+        url: "https://www.gog.com/en/game/baldurs_gate_iii"
+      }
+    ]
+  },
+  {
+    query: "Elden Ring",
+    offers: [
+      {
+        s: "steam",
+        title: "ELDEN RING • Steam",
+        usd: 35.99,
+        tl: 1259.65,
+        fxMode: "usd-fx",
+        d: 40,
+        url: "https://store.steampowered.com/app/1245620/ELDEN_RING/"
+      },
+      {
+        s: "xbox",
+        title: "ELDEN RING • Xbox",
+        usd: 35.99,
+        tl: 1259.65,
+        fxMode: "usd-fx",
+        d: 40,
+        url: "https://www.xbox.com/games/store/elden-ring/9nr3w256x873"
+      },
+      {
+        s: "epic",
+        title: "ELDEN RING • Epic",
+        usd: 35.99,
+        tl: 1259.65,
+        fxMode: "usd-fx",
+        d: 40,
+        url: "https://store.epicgames.com/en-US/browse?q=Elden%20Ring"
+      }
+    ]
+  },
+  {
+    query: "Red Dead Redemption 2",
+    offers: [
+      {
+        s: "steam",
+        title: "Red Dead Redemption 2 • Steam",
+        usd: 19.79,
+        tl: 692.65,
+        fxMode: "usd-fx",
+        d: 67,
+        url: "https://store.steampowered.com/app/1174180/Red_Dead_Redemption_2/"
+      },
+      {
+        s: "xbox",
+        title: "Red Dead Redemption 2 • Xbox",
+        usd: 19.79,
+        tl: 692.65,
+        fxMode: "usd-fx",
+        d: 67,
+        url: "https://www.xbox.com/games/store/red-dead-redemption-2/9n2zdn7nwqkv"
+      },
+      {
+        s: "epic",
+        title: "Red Dead Redemption 2 • Epic",
+        usd: 19.79,
+        tl: 692.65,
+        fxMode: "usd-fx",
+        d: 67,
+        url: "https://store.epicgames.com/en-US/p/red-dead-redemption-2"
+      }
+    ]
+  },
+  {
+    query: "Grand Theft Auto V",
+    offers: [
+      {
+        s: "steam",
+        title: "Grand Theft Auto V • Steam",
+        usd: 14.98,
+        tl: 524.3,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://store.steampowered.com/app/271590/Grand_Theft_Auto_V/"
+      },
+      {
+        s: "xbox",
+        title: "Grand Theft Auto V (Xbox Series X|S) • Xbox",
+        usd: 19.99,
+        tl: 699.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://www.xbox.com/games/store/grand-theft-auto-v-xbox-series-xs/9nxmbhvvwz94"
+      },
+      {
+        s: "epic",
+        title: "Grand Theft Auto V: Premium Edition • Epic",
+        usd: 14.98,
+        tl: 524.3,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://store.epicgames.com/en-US/p/grand-theft-auto-v"
+      }
+    ]
+  },
+  {
+    query: "God of War",
+    offers: [
+      {
+        s: "steam",
+        title: "God of War • Steam",
+        usd: 24.99,
+        tl: 874.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://store.steampowered.com/app/1593500/God_of_War/"
+      },
+      {
+        s: "epic",
+        title: "God of War • Epic",
+        usd: 24.99,
+        tl: 874.65,
+        fxMode: "usd-fx",
+        d: 50,
+        url: "https://store.epicgames.com/en-US/p/god-of-war"
+      }
+    ]
+  },
+  {
+    query: "Hogwarts Legacy",
+    offers: [
+      {
+        s: "steam",
+        title: "Hogwarts Legacy • Steam",
+        usd: 17.99,
+        tl: 629.65,
+        fxMode: "usd-fx",
+        d: 70,
+        url: "https://store.steampowered.com/app/990080/Hogwarts_Legacy/"
+      },
+      {
+        s: "xbox",
+        title: "Hogwarts Legacy • Xbox",
+        usd: 17.99,
+        tl: 629.65,
+        fxMode: "usd-fx",
+        d: 70,
+        url: "https://www.xbox.com/games/store/hogwarts-legacy/9mt8ptcjh068"
+      },
+      {
