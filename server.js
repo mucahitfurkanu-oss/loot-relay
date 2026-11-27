@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v4-trace-train";
+const RELAY_VERSION = "v5-clean-match";
 
 const cache = new Map();
 
@@ -33,7 +33,7 @@ function getQueryTerms(q) {
 function matchesQuery(title, q) {
   const cleanTitle = String(title || "").toLowerCase();
   const terms = getQueryTerms(q);
-  if (terms.length === 0) return true;
+  if (terms.length === 0) return false;
   return terms.every((term) => cleanTitle.includes(term));
 }
 
@@ -127,7 +127,7 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
 
   const matchedGames = games
     .filter((g) => {
-      const name = g?.external || g?.title || "";
+      const name = String(g?.external || g?.title || "").trim();
       return Boolean(g?.gameID && name && matchesQuery(name, q));
     })
     .slice(0, 8);
@@ -151,7 +151,7 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
     const storeDeal = deals.find((d) => String(d.storeID) === String(storeId));
     if (!storeDeal) continue;
 
-    const gameTitle = detail?.info?.title || g.external || g.title;
+    const gameTitle = String(detail?.info?.title || g.external || g.title || "").trim();
     if (!matchesQuery(gameTitle, q)) continue;
 
     const disc = Number(storeDeal.price);
