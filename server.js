@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v3-games-api";
+const RELAY_VERSION = "v4-trace-train";
 
 const cache = new Map();
 
@@ -118,7 +118,7 @@ async function fetchJson(url, options = {}) {
 async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
   const listUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
     q
-  )}&limit=10`;
+  )}&limit=12`;
   const games = await fetchJson(listUrl, {
     headers: { Referer: "https://www.cheapshark.com/" }
   });
@@ -126,7 +126,10 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
   if (!Array.isArray(games) || games.length === 0) return [];
 
   const matchedGames = games
-    .filter((g) => g && g.gameID && g.external && matchesQuery(g.external, q))
+    .filter((g) => {
+      const name = g?.external || g?.title || "";
+      return Boolean(g?.gameID && name && matchesQuery(name, q));
+    })
     .slice(0, 8);
 
   if (matchedGames.length === 0) return [];
@@ -148,13 +151,16 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
     const storeDeal = deals.find((d) => String(d.storeID) === String(storeId));
     if (!storeDeal) continue;
 
+    const gameTitle = detail?.info?.title || g.external || g.title;
+    if (!matchesQuery(gameTitle, q)) continue;
+
     const disc = Number(storeDeal.price);
     const orig = Number(storeDeal.retailPrice);
     if (!Number.isFinite(disc) || disc < 0) continue;
 
     offers.push({
       s: storeCode,
-      title: `${g.external} • ${labelSuffix}`,
+      title: `${gameTitle} • ${labelSuffix}`,
       usd: disc,
       fxMode: "usd-fx",
       d:
