@@ -4,7 +4,7 @@ const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const POOL_REFRESH_MS = 15 * 60 * 1000;
-const RELAY_VERSION = "v10-data-pool";
+const RELAY_VERSION = "v11-live-pool-prices";
 
 const SEED_QUERIES = [
   "Witcher",
@@ -23,6 +23,7 @@ const cache = new Map();
 const pool = new Map();
 let lastPoolSyncAt = null;
 let poolSyncInFlight = false;
+let resolvedStores = { epicStoreIds: ["25"], gogStoreIds: ["31"], allStores: [] };
 
 const HEADERS = {
   "User-Agent":
@@ -60,69 +61,9 @@ function isStrictTitleMatch(title, q) {
   return terms.every((term) => normTitle.includes(term));
 }
 
-function parsePriceValue(val) {
-  if (val == null) return null;
-  if (typeof val === "number") return Number.isFinite(val) ? val : null;
-  if (typeof val === "string") {
-    const s = val.replace(/[^\d.,-]/g, "").trim();
-    if (!s) return null;
-    if (s.includes(",") && s.includes(".")) {
-      const lastComma = s.lastIndexOf(",");
-      const lastDot = s.lastIndexOf(".");
-      const norm =
-        lastComma > lastDot
-          ? s.replace(/\./g, "").replace(",", ".")
-          : s.replace(/,/g, "");
-      const n = Number(norm);
-      return Number.isFinite(n) ? n : null;
-    }
-    if (s.includes(",")) {
-      const parts = s.split(",");
-      const norm =
-        parts[parts.length - 1].length <= 2
-          ? s.replace(",", ".")
-          : s.replace(/,/g, "");
-      const n = Number(norm);
-      return Number.isFinite(n) ? n : null;
-    }
-    const n = Number(s);
-    return Number.isFinite(n) ? n : null;
-  }
-  return null;
-}
-
-function extractAnyPrice(obj) {
-  if (obj == null) return null;
-  if (typeof obj === "number") return Number.isFinite(obj) ? obj : null;
-  if (typeof obj === "string") return parsePriceValue(obj);
-  if (typeof obj === "object") {
-    const keys = [
-      "finalMoney",
-      "finalPrice",
-      "finalAmount",
-      "final",
-      "amount",
-      "value",
-      "numeric",
-      "price",
-      "baseMoney",
-      "basePrice",
-      "baseAmount",
-      "base"
-    ];
-    for (const k of keys) {
-      if (obj[k] != null) {
-        const v = extractAnyPrice(obj[k]);
-        if (v != null) return v;
-      }
-    }
-  }
-  return null;
-}
-
 async function fetchJson(url, options = {}) {
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 8500);
+  const t = setTimeout(() => ctl.abort(), 9000);
   try {
     const r = await fetch(url, {
       ...options,
@@ -138,7 +79,82 @@ async function fetchJson(url, options = {}) {
   }
 }
 
-async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
+async function refreshStoreIds() {
+  const stores = await fetchJson("https://www.cheapshark.com/api/1.0/stores", {
+    headers: { Referer: "https://www.cheapshark.com/" }
+  });
+  if (!Array.isArray(stores) || stores.length === 0) return resolvedStores;
+
+  const epicIds = [];
+  const gogIds = [];
+  const compactList = [];
+
+  for (const s of stores) {
+    if (!s || s.storeID == null) continue;
+    const id = String(s.storeID);
+    const name = String(s.storeName || "");
+    const low = name.toLowerCase();
+    compactList.push({ storeID: id, storeName: name, isActive: s.isActive });
+    if (low.includes("epic")) epicIds.push(id);
+    if (low.includes("gog")) gogIds.push(id);
+  }
+
+  if (epicIds.length === 0) epicIds.push("25");
+  if (gogIds.length === 0) gogIds.push("31");
+
+  resolvedStores = {
+    epicStoreIds: epicIds,
+    gogStoreIds: gogIds,
+    allStores: compactList
+  };
+  return resolvedStores;
+}
+
+async function queryCheapSharkDealsByStore(storeIds, storeCode, labelSuffix, q) {
+  const idsParam = Array.from(new Set(storeIds)).join(",");
+  const dealsUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=${encodeURIComponent(
+    idsParam
+  )}&title=${encodeURIComponent(q)}&pageSize=20`;
+
+  const deals = await fetchJson(dealsUrl, {
+    headers: { Referer: "https://www.cheapshark.com/" }
+  });
+
+  if (!Array.isArray(deals) || deals.length === 0) return [];
+
+  const offers = [];
+  for (const d of deals) {
+    const title = String(d?.title || "").trim();
+    if (!isStrictTitleMatch(title, q)) continue;
+
+    const disc = Number(d?.salePrice);
+    const orig = Number(d?.normalPrice);
+    if (!Number.isFinite(disc) || disc < 0) continue;
+
+    const savingsPct =
+      orig > disc
+        ? Math.round(((orig - disc) / orig) * 100)
+        : Math.round(Number(d?.savings || 0));
+
+    offers.push({
+      s: storeCode,
+      title: `${title} • ${labelSuffix}`,
+      usd: disc,
+      normalUsd: Number.isFinite(orig) && orig > 0 ? orig : undefined,
+      fxMode: "usd-fx",
+      d: savingsPct,
+      url: d?.dealID
+        ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
+            d.dealID
+          )}`
+        : "https://www.cheapshark.com/"
+    });
+  }
+
+  return offers.slice(0, 8);
+}
+
+async function queryCheapSharkGamesFallback(storeIds, storeCode, labelSuffix, q) {
   const listUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
     q
   )}&limit=15`;
@@ -167,11 +183,13 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
 
   if (!infoMap || typeof infoMap !== "object") return [];
 
+  const idSet = new Set(storeIds.map(String));
   const offers = [];
+
   for (const g of matchedGames) {
     const detail = infoMap[g.gameID];
     const deals = Array.isArray(detail?.deals) ? detail.deals : [];
-    const storeDeal = deals.find((d) => String(d.storeID) === String(storeId));
+    const storeDeal = deals.find((d) => idSet.has(String(d.storeID)));
     if (!storeDeal) continue;
 
     const gameTitle = String(
@@ -187,6 +205,7 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
       s: storeCode,
       title: `${gameTitle} • ${labelSuffix}`,
       usd: disc,
+      normalUsd: Number.isFinite(orig) && orig > 0 ? orig : undefined,
       fxMode: "usd-fx",
       d:
         orig > disc
@@ -196,202 +215,54 @@ async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
         ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
             storeDeal.dealID
           )}`
-        : `https://www.cheapshark.com/`
+        : "https://www.cheapshark.com/"
     });
   }
 
-  return offers.filter((o) => isStrictTitleMatch(o.title, q)).slice(0, 8);
+  return offers.slice(0, 8);
 }
 
-async function queryGog(q) {
-  const url = `https://catalog.gog.com/v1/catalog?limit=25&order=desc:score&productType=in:game&query=${encodeURIComponent(
-    q
-  )}&country=US&currency=USD&locale=en-US`;
+async function queryStore(store, q) {
+  if (
+    !resolvedStores.allStores ||
+    resolvedStores.allStores.length === 0
+  ) {
+    await refreshStoreIds();
+  }
 
-  const data = await fetchJson(url, {
-    headers: { Referer: "https://www.gog.com/en/games" }
-  });
+  const isEpic = store === "epic";
+  const storeIds = isEpic
+    ? resolvedStores.epicStoreIds
+    : resolvedStores.gogStoreIds;
+  const labelSuffix = isEpic ? "Epic" : "GOG";
 
-  const list =
-    data?.products ||
-    data?.items ||
-    data?.games ||
-    data?.data?.products ||
-    [];
-
-  const directOffers = Array.isArray(list)
-    ? list
-        .filter(
-          (item) =>
-            item &&
-            item.title &&
-            isStrictTitleMatch(item.title, q) &&
-            item.price &&
-            typeof item.price === "object"
-        )
-        .map((item) => {
-          const p = item.price;
-          let disc = extractAnyPrice(
-            p.finalMoney ?? p.finalPrice ?? p.final ?? p
-          );
-          let orig = extractAnyPrice(
-            p.baseMoney ?? p.basePrice ?? p.base ?? null
-          );
-
-          if (disc != null && disc >= 100 && Number.isInteger(disc)) {
-            disc = Number((disc / 100).toFixed(2));
-          }
-          if (orig != null && orig >= 100 && Number.isInteger(orig)) {
-            orig = Number((orig / 100).toFixed(2));
-          }
-
-          if (disc == null || !Number.isFinite(disc) || disc < 0) return null;
-
-          const slug =
-            item.slug ||
-            (item.storeLink ? String(item.storeLink).split("/game/")[1] : "");
-
-          return {
-            s: "gog",
-            title: `${item.title} • GOG Relay`,
-            usd: disc,
-            fxMode: "usd-fx",
-            d:
-              orig && orig > disc
-                ? Math.round(((orig - disc) / orig) * 100)
-                : Number(p.discountPercentage || p.discount || 0),
-            url: slug
-              ? `https://www.gog.com/en/game/${encodeURIComponent(
-                  String(slug).replace(/^\/+|\/+$/g, "")
-                )}`
-              : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
-          };
-        })
-        .filter(Boolean)
-        .slice(0, 8)
-    : [];
-
-  if (directOffers.length > 0) return directOffers;
-
-  return queryCheapSharkByGameIds(31, "gog", "GOG (CheapShark)", q);
-}
-
-async function queryEpic(q) {
-  const graphqlBody = {
-    query: `
-      query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) {
-        Catalog {
-          searchStore(allowCountries: $allowCountries, category: $category, count: $count, country: $country, keywords: $keywords, locale: $locale, sortBy: $sortBy, sortDir: $sortDir, withPrice: $withPrice) {
-            elements {
-              title
-              productSlug
-              urlSlug
-              catalogNs { mappings(pageType: "productHome") { pageSlug } }
-              offerMappings { pageSlug }
-              price(country: $country) {
-                totalPrice {
-                  discountPrice
-                  originalPrice
-                  currencyCode
-                }
-              }
-            }
-          }
-        }
-      }
-    `,
-    variables: {
-      allowCountries: "US",
-      category: "games/edition/base|software/game|games/edition",
-      count: 15,
-      country: "US",
-      keywords: q,
-      locale: "en-US",
-      sortBy: "relevancy",
-      sortDir: "DESC",
-      withPrice: true
-    }
-  };
-
-  const data = await fetchJson("https://store.epicgames.com/graphql", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Origin: "https://store.epicgames.com",
-      Referer: "https://store.epicgames.com/en-US/browse"
-    },
-    body: JSON.stringify(graphqlBody)
-  });
-
-  const elements = data?.data?.Catalog?.searchStore?.elements || [];
-  const directOffers = elements
-    .filter(
-      (el) =>
-        el &&
-        el.title &&
-        isStrictTitleMatch(el.title, q) &&
-        el.price?.totalPrice
-    )
-    .slice(0, 8)
-    .map((el) => {
-      const p = el.price.totalPrice;
-      const disc = Number(p.discountPrice) / 100;
-      const orig = Number(p.originalPrice) / 100;
-      if (!Number.isFinite(disc) || disc < 0) return null;
-      if (disc === 0 && !(orig > 0)) return null;
-
-      const slug =
-        el.catalogNs?.mappings?.[0]?.pageSlug ||
-        el.offerMappings?.[0]?.pageSlug ||
-        el.productSlug ||
-        el.urlSlug;
-
-      return {
-        s: "epic",
-        title: `${el.title} • Epic Relay`,
-        usd: p.currencyCode === "USD" ? disc : undefined,
-        tl: p.currencyCode === "TRY" ? disc : undefined,
-        fxMode: p.currencyCode === "TRY" ? "direct-try" : "usd-fx",
-        d:
-          orig > 0 && disc < orig
-            ? Math.round(((orig - disc) / orig) * 100)
-            : 0,
-        url: slug
-          ? `https://store.epicgames.com/en-US/p/${encodeURIComponent(
-              String(slug).replace(/\/home$/, "")
-            )}`
-          : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(q)}`
-      };
-    })
-    .filter(Boolean);
-
-  if (directOffers.length > 0) return directOffers;
-
-  const fallback = await queryCheapSharkByGameIds(
-    25,
-    "epic",
-    "Epic (CheapShark)",
+  const primaryOffers = await queryCheapSharkDealsByStore(
+    storeIds,
+    store,
+    labelSuffix,
     q
   );
-  return fallback.filter((item) => isStrictTitleMatch(item.title, q));
-}
+  if (primaryOffers.length > 0) return primaryOffers;
 
-async function fetchStoreOffers(store, q) {
-  const rawOffers = store === "gog" ? await queryGog(q) : await queryEpic(q);
-  return Array.isArray(rawOffers)
-    ? rawOffers.filter((item) => item && isStrictTitleMatch(item.title, q))
-    : [];
+  const fallbackOffers = await queryCheapSharkGamesFallback(
+    storeIds,
+    store,
+    labelSuffix,
+    q
+  );
+  return fallbackOffers;
 }
 
 async function syncPool(queries = SEED_QUERIES) {
   if (poolSyncInFlight) return;
   poolSyncInFlight = true;
   try {
+    await refreshStoreIds();
     for (const q of queries) {
       const key = q.toLowerCase();
       const [epicOffers, gogOffers] = await Promise.all([
-        fetchStoreOffers("epic", q),
-        fetchStoreOffers("gog", q)
+        queryStore("epic", q),
+        queryStore("gog", q)
       ]);
       const combined = [...epicOffers, ...gogOffers];
       pool.set(key, {
@@ -428,7 +299,9 @@ const server = http.createServer(async (req, res) => {
       ok: true,
       ver: RELAY_VERSION,
       poolCount: pool.size,
-      lastPoolSyncAt
+      lastPoolSyncAt,
+      epicStoreIds: resolvedStores.epicStoreIds,
+      gogStoreIds: resolvedStores.gogStoreIds
     });
   }
 
@@ -439,15 +312,31 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (url.pathname === "/stores") {
+    await refreshStoreIds();
+    return sendJson(res, 200, {
+      ok: true,
+      ver: RELAY_VERSION,
+      epicStoreIds: resolvedStores.epicStoreIds,
+      gogStoreIds: resolvedStores.gogStoreIds,
+      stores: resolvedStores.allStores
+    });
+  }
+
   if (url.pathname === "/pool") {
     if (pool.size === 0 && !poolSyncInFlight) {
       await syncPool();
     }
     const items = Array.from(pool.values());
+    const totalOffers = items.reduce(
+      (acc, item) => acc + (item.offers?.length || 0),
+      0
+    );
     return sendJson(res, 200, {
       ok: true,
       ver: RELAY_VERSION,
       count: items.length,
+      totalOffers,
       lastPoolSyncAt,
       items
     });
@@ -473,7 +362,7 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  const offers = await fetchStoreOffers(store, q);
+  const offers = await queryStore(store, q);
   cache.set(key, { at: Date.now(), offers });
   return sendJson(res, 200, {
     offers,
