@@ -24,41 +24,61 @@ function sendJson(res, status, data) {
 function parsePriceValue(val) {
   if (val == null) return null;
   if (typeof val === "number") return Number.isFinite(val) ? val : null;
-  if (typeof val === "object") {
-    const inner =
-      val.amount ??
-      val.value ??
-      val.final ??
-      val.finalAmount ??
-      val.numeric ??
-      val.price ??
-      null;
-    if (inner != null) return parsePriceValue(inner);
-    return null;
-  }
-  const s = String(val).replace(/[^\d.,-]/g, "").trim();
-  if (!s) return null;
-  if (s.includes(",") && s.includes(".")) {
-    const lastComma = s.lastIndexOf(",");
-    const lastDot = s.lastIndexOf(".");
-    const norm =
-      lastComma > lastDot
-        ? s.replace(/\./g, "").replace(",", ".")
-        : s.replace(/,/g, "");
-    const n = Number(norm);
+  if (typeof val === "string") {
+    const s = val.replace(/[^\d.,-]/g, "").trim();
+    if (!s) return null;
+    if (s.includes(",") && s.includes(".")) {
+      const lastComma = s.lastIndexOf(",");
+      const lastDot = s.lastIndexOf(".");
+      const norm =
+        lastComma > lastDot
+          ? s.replace(/\./g, "").replace(",", ".")
+          : s.replace(/,/g, "");
+      const n = Number(norm);
+      return Number.isFinite(n) ? n : null;
+    }
+    if (s.includes(",")) {
+      const parts = s.split(",");
+      const norm =
+        parts[parts.length - 1].length <= 2
+          ? s.replace(",", ".")
+          : s.replace(/,/g, "");
+      const n = Number(norm);
+      return Number.isFinite(n) ? n : null;
+    }
+    const n = Number(s);
     return Number.isFinite(n) ? n : null;
   }
-  if (s.includes(",")) {
-    const parts = s.split(",");
-    const norm =
-      parts[parts.length - 1].length <= 2
-        ? s.replace(",", ".")
-        : s.replace(/,/g, "");
-    const n = Number(norm);
-    return Number.isFinite(n) ? n : null;
+  return null;
+}
+
+function extractAnyPrice(obj) {
+  if (obj == null) return null;
+  if (typeof obj === "number") return Number.isFinite(obj) ? obj : null;
+  if (typeof obj === "string") return parsePriceValue(obj);
+  if (typeof obj === "object") {
+    const keys = [
+      "finalMoney",
+      "finalPrice",
+      "finalAmount",
+      "final",
+      "amount",
+      "value",
+      "numeric",
+      "price",
+      "baseMoney",
+      "basePrice",
+      "baseAmount",
+      "base"
+    ];
+    for (const k of keys) {
+      if (obj[k] != null) {
+        const v = extractAnyPrice(obj[k]);
+        if (v != null) return v;
+      }
+    }
   }
-  const n = Number(s);
-  return Number.isFinite(n) ? n : null;
+  return null;
 }
 
 async function fetchJson(url, options = {}) {
@@ -80,87 +100,66 @@ async function fetchJson(url, options = {}) {
 }
 
 async function queryGog(q) {
-  const urls = [
-    `https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=${encodeURIComponent(
-      q
-    )}&country=US&currency=USD&locale=en-US`,
-    `https://embed.gog.com/games/ajax/filtered?mediaType=game&search=${encodeURIComponent(
-      q
-    )}`
-  ];
+  const url = `https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game&query=${encodeURIComponent(
+    q
+  )}&country=US&currency=USD&locale=en-US`;
 
-  for (const u of urls) {
-    const data = await fetchJson(u, {
-      headers: { Referer: "https://www.gog.com/en/games" }
-    });
-    const list = data && (data.products || data.items || data.games);
-    if (!Array.isArray(list) || list.length === 0) continue;
+  const data = await fetchJson(url, {
+    headers: { Referer: "https://www.gog.com/en/games" }
+  });
 
-    const offers = list
-      .filter((item) => item && item.title)
-      .slice(0, 8)
-      .map((item) => {
-        const p = item.price && typeof item.price === "object" ? item.price : {};
-        const rawFinal =
-          p.finalMoney ??
-          p.finalAmount ??
-          p.final ??
-          p.amount ??
-          item.price;
-        const rawBase = p.baseMoney ?? p.baseAmount ?? p.base ?? null;
+  const list =
+    data?.products ||
+    data?.items ||
+    data?.games ||
+    data?.data?.products ||
+    [];
 
-        let disc = parsePriceValue(rawFinal);
-        let orig = parsePriceValue(rawBase);
+  if (!Array.isArray(list) || list.length === 0) return [];
 
-        if (
-          disc != null &&
-          disc >= 100 &&
-          !String(rawFinal).includes(".") &&
-          !String(rawFinal).includes(",")
-        ) {
-          disc = Number((disc / 100).toFixed(2));
-        }
-        if (
-          orig != null &&
-          orig >= 100 &&
-          !String(rawBase).includes(".") &&
-          !String(rawBase).includes(",")
-        ) {
-          orig = Number((orig / 100).toFixed(2));
-        }
+  return list
+    .filter((item) => item && item.title)
+    .slice(0, 8)
+    .map((item) => {
+      const p = item.price && typeof item.price === "object" ? item.price : {};
+      let disc = extractAnyPrice(
+        p.finalMoney ?? p.finalPrice ?? p.final ?? item.price
+      );
+      let orig = extractAnyPrice(p.baseMoney ?? p.basePrice ?? p.base ?? null);
 
-        if (disc == null || disc < 0) return null;
-        if (disc === 0 && !(orig > 0) && !p.isFree) return null;
+      if (disc != null && disc >= 100 && Number.isInteger(disc)) {
+        disc = Number((disc / 100).toFixed(2));
+      }
+      if (orig != null && orig >= 100 && Number.isInteger(orig)) {
+        orig = Number((orig / 100).toFixed(2));
+      }
 
-        const slug =
-          item.slug ||
-          (item.storeLink ? String(item.storeLink).split("/game/")[1] : "");
+      if (disc == null || disc < 0) return null;
 
-        return {
-          s: "gog",
-          title: `${item.title} • GOG Relay`,
-          usd: disc,
-          fxMode: "usd-fx",
-          d:
-            orig && orig > disc
-              ? Math.round(((orig - disc) / orig) * 100)
-              : Number(p.discountPercentage || p.discount || 0),
-          url: slug
-            ? `https://www.gog.com/en/game/${encodeURIComponent(
-                String(slug).replace(/^\/+|\/+$/g, "")
-              )}`
-            : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
-        };
-      })
-      .filter(Boolean);
+      const slug =
+        item.slug ||
+        (item.storeLink ? String(item.storeLink).split("/game/")[1] : "");
 
-    if (offers.length > 0) return offers;
-  }
-  return [];
+      return {
+        s: "gog",
+        title: `${item.title} • GOG Relay`,
+        usd: disc,
+        fxMode: "usd-fx",
+        d:
+          orig && orig > disc
+            ? Math.round(((orig - disc) / orig) * 100)
+            : Number(p.discountPercentage || p.discount || 0),
+        url: slug
+          ? `https://www.gog.com/en/game/${encodeURIComponent(
+              String(slug).replace(/^\/+|\/+$/g, "")
+            )}`
+          : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
+      };
+    })
+    .filter(Boolean);
 }
 
 async function queryEpic(q) {
-  // Epic GraphQL tam sorgu gövdesi (hash gerektirmeyen doğrudan POST sorgusu)
   const graphqlBody = {
     query: `
       query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) {
@@ -257,18 +256,28 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 401, { error: "Unauthorized" });
     }
   }
-if (url.pathname === "/debug") {
+
+  if (url.pathname === "/debug") {
     const store = (url.searchParams.get("store") || "").toLowerCase();
     const q = (url.searchParams.get("q") || "Witcher").trim().slice(0, 100);
 
     if (store === "gog") {
-      const gogUrl = `https://catalog.gog.com/v1/catalog?limit=5&order=desc:score&productType=in:game&query=${encodeURIComponent(q)}&country=US&currency=USD&locale=en-US`;
+      const gogUrl = `https://catalog.gog.com/v1/catalog?limit=5&order=desc:score&productType=in:game&query=${encodeURIComponent(
+        q
+      )}&country=US&currency=USD&locale=en-US`;
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 9000);
       try {
-        const r = await fetch(gogUrl, { headers: { ...HEADERS, Referer: "https://www.gog.com/en/games" }, signal: ctl.signal });
+        const r = await fetch(gogUrl, {
+          headers: { ...HEADERS, Referer: "https://www.gog.com/en/games" },
+          signal: ctl.signal
+        });
         const text = await r.text();
-        return sendJson(res, 200, { store: "gog", status: r.status, sample: text.slice(0, 500) });
+        return sendJson(res, 200, {
+          store: "gog",
+          status: r.status,
+          sample: text.slice(0, 800)
+        });
       } catch (e) {
         return sendJson(res, 200, { store: "gog", error: String(e) });
       } finally {
@@ -279,19 +288,38 @@ if (url.pathname === "/debug") {
     if (store === "epic") {
       const graphqlBody = {
         query: `query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) { Catalog { searchStore(allowCountries: $allowCountries, category: $category, count: $count, country: $country, keywords: $keywords, locale: $locale, sortBy: $sortBy, sortDir: $sortDir, withPrice: $withPrice) { elements { title price(country: $country) { totalPrice { discountPrice originalPrice currencyCode } } } } } }`,
-        variables: { allowCountries: "US", category: "games/edition/base|software/game|games/edition", count: 5, country: "US", keywords: q, locale: "en-US", sortBy: "relevancy", sortDir: "DESC", withPrice: true }
+        variables: {
+          allowCountries: "US",
+          category: "games/edition/base|software/game|games/edition",
+          count: 5,
+          country: "US",
+          keywords: q,
+          locale: "en-US",
+          sortBy: "relevancy",
+          sortDir: "DESC",
+          withPrice: true
+        }
       };
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 9000);
       try {
         const r = await fetch("https://store.epicgames.com/graphql", {
           method: "POST",
-          headers: { ...HEADERS, "Content-Type": "application/json", Origin: "https://store.epicgames.com", Referer: "https://store.epicgames.com/en-US/browse" },
+          headers: {
+            ...HEADERS,
+            "Content-Type": "application/json",
+            Origin: "https://store.epicgames.com",
+            Referer: "https://store.epicgames.com/en-US/browse"
+          },
           body: JSON.stringify(graphqlBody),
           signal: ctl.signal
         });
         const text = await r.text();
-        return sendJson(res, 200, { store: "epic", status: r.status, sample: text.slice(0, 500) });
+        return sendJson(res, 200, {
+          store: "epic",
+          status: r.status,
+          sample: text.slice(0, 800)
+        });
       } catch (e) {
         return sendJson(res, 200, { store: "epic", error: String(e) });
       } finally {
@@ -299,6 +327,7 @@ if (url.pathname === "/debug") {
       }
     }
   }
+
   if (url.pathname !== "/relay") {
     return sendJson(res, 404, { error: "Not found" });
   }
