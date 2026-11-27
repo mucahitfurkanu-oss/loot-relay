@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const CACHE_PREFIX = "v2:";
+const RELAY_VERSION = "v3-games-api";
 
 const cache = new Map();
 
@@ -341,7 +341,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://localhost:${PORT}`);
 
   if (url.pathname === "/health") {
-    return sendJson(res, 200, { ok: true });
+    return sendJson(res, 200, { ok: true, ver: RELAY_VERSION });
   }
 
   if (RELAY_TOKEN) {
@@ -374,12 +374,13 @@ const server = http.createServer(async (req, res) => {
             : text.slice(0, 800);
         return sendJson(res, 200, {
           store: "gog",
+          ver: RELAY_VERSION,
           status: r.status,
           hasPriceKey: idx > -1,
           sample: snippet
         });
       } catch (e) {
-        return sendJson(res, 200, { store: "gog", error: String(e) });
+        return sendJson(res, 200, { store: "gog", ver: RELAY_VERSION, error: String(e) });
       } finally {
         clearTimeout(t);
       }
@@ -399,11 +400,12 @@ const server = http.createServer(async (req, res) => {
         const text = await r.text();
         return sendJson(res, 200, {
           store: "epic-games",
+          ver: RELAY_VERSION,
           status: r.status,
           sample: text.slice(0, 800)
         });
       } catch (e) {
-        return sendJson(res, 200, { store: "epic-games", error: String(e) });
+        return sendJson(res, 200, { store: "epic-games", ver: RELAY_VERSION, error: String(e) });
       } finally {
         clearTimeout(t);
       }
@@ -417,20 +419,20 @@ const server = http.createServer(async (req, res) => {
   const store = (url.searchParams.get("store") || "").toLowerCase();
   const q = (url.searchParams.get("q") || "").trim().slice(0, 100);
   if (!q || (store !== "gog" && store !== "epic")) {
-    return sendJson(res, 400, { offers: [] });
+    return sendJson(res, 400, { offers: [], ver: RELAY_VERSION });
   }
 
-  const key = `${CACHE_PREFIX}${store}:${q.toLowerCase()}`;
+  const key = `${RELAY_VERSION}:${store}:${q.toLowerCase()}`;
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_TTL_MS) {
-    return sendJson(res, 200, { offers: hit.offers, cached: true });
+    return sendJson(res, 200, { offers: hit.offers, cached: true, ver: RELAY_VERSION });
   }
 
   const offers = store === "gog" ? await queryGog(q) : await queryEpic(q);
   cache.set(key, { at: Date.now(), offers });
-  return sendJson(res, 200, { offers, cached: false });
+  return sendJson(res, 200, { offers, cached: false, ver: RELAY_VERSION });
 });
 
 server.listen(PORT, () => {
-  console.log(`Loot relay listening on port ${PORT}`);
+  console.log(`Loot relay listening on port ${PORT} (${RELAY_VERSION})`);
 });
