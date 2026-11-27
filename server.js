@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v5-clean-match";
+const RELAY_VERSION = "v6-expose-train";
 
 const cache = new Map();
 
@@ -392,29 +392,24 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (store === "epic") {
+    if (store === "epic" || store === "epic-raw") {
       const csUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
         q
-      )}&limit=5`;
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 8500);
-      try {
-        const r = await fetch(csUrl, {
-          headers: { ...HEADERS, Referer: "https://www.cheapshark.com/" },
-          signal: ctl.signal
-        });
-        const text = await r.text();
-        return sendJson(res, 200, {
-          store: "epic-games",
-          ver: RELAY_VERSION,
-          status: r.status,
-          sample: text.slice(0, 800)
-        });
-      } catch (e) {
-        return sendJson(res, 200, { store: "epic-games", ver: RELAY_VERSION, error: String(e) });
-      } finally {
-        clearTimeout(t);
-      }
+      )}&limit=12`;
+      const games = await fetchJson(csUrl, {
+        headers: { Referer: "https://www.cheapshark.com/" }
+      });
+      const matched = Array.isArray(games)
+        ? games.filter((g) => matchesQuery(g?.external || g?.title || "", q))
+        : [];
+      return sendJson(res, 200, {
+        store: "epic-raw",
+        ver: RELAY_VERSION,
+        totalGames: Array.isArray(games) ? games.length : 0,
+        matchedCount: matched.length,
+        matchedTitles: matched.map((g) => g.external || g.title),
+        rawSample: Array.isArray(games) ? games.slice(0, 3) : null
+      });
     }
   }
 
