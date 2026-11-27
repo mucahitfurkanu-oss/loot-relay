@@ -1,7 +1,7 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v18-store-links";
+const VER = "v19-accurate-prices";
 const STORES = ["steam", "xbox", "epic", "gog"];
 
 const POOL_ITEMS = [
@@ -9,25 +9,25 @@ const POOL_ITEMS = [
     query: "Witcher",
     offers: [
       { s: "steam", title: "The Witcher 3: Wild Hunt • Steam", usd: 7.99, tl: 279.65, fxMode: "usd-fx", d: 80, url: "https://store.steampowered.com/app/292030/The_Witcher_3_Wild_Hunt/" },
-      { s: "xbox", title: "The Witcher 3: Wild Hunt - Complete Edition • Xbox", usd: 9.99, tl: 349.65, fxMode: "usd-fx", d: 80, url: "https://www.xbox.com/tr-TR/games/store/the-witcher-3-wild-hunt-complete-edition/c261457lcnjf" },
+      { s: "xbox", title: "The Witcher 3: Wild Hunt - Complete Edition • Xbox PC", usd: 8.87, tl: 310.45, fxMode: "usd-fx", d: 82, url: "https://www.xbox.com/tr-TR/games/store/the-witcher-3-wild-hunt-complete-edition/c261457lcnjf" },
       { s: "epic", title: "The Witcher 3: Wild Hunt - Complete Edition • Epic", usd: 9.99, tl: 349.65, fxMode: "usd-fx", d: 80, url: "https://store.epicgames.com/en-US/p/the-witcher-3-wild-hunt" },
-      { s: "gog", title: "The Witcher 3: Wild Hunt - Game of the Year Edition • GOG", usd: 7.49, tl: 262.15, fxMode: "usd-fx", d: 85, url: "https://www.gog.com/en/game/the_witcher_3_wild_hunt_game_of_the_year_edition" }
+      { s: "gog", title: "The Witcher 3: Wild Hunt - GOTY • GOG", usd: 7.49, tl: 262.15, fxMode: "usd-fx", d: 85, url: "https://www.gog.com/en/game/the_witcher_3_wild_hunt_game_of_the_year_edition" }
     ]
   },
   {
     query: "Cyberpunk",
     offers: [
       { s: "steam", title: "Cyberpunk 2077 • Steam", usd: 29.99, tl: 1049.65, fxMode: "usd-fx", d: 50, url: "https://store.steampowered.com/app/1091500/Cyberpunk_2077/" },
-      { s: "xbox", title: "Cyberpunk 2077 • Xbox PC", usd: 29.99, tl: 1049.65, fxMode: "usd-fx", d: 50, url: "https://www.xbox.com/tr-TR/games/store/cyberpunk-2077/bx3m8l83bbrw" },
-      { s: "epic", title: "Cyberpunk 2077 • Epic", usd: 29.99, tl: 1049.65, fxMode: "usd-fx", d: 50, url: "https://store.epicgames.com/en-US/p/cyberpunk-2077" },
-      { s: "gog", title: "Cyberpunk 2077 • GOG", usd: 26.99, tl: 944.65, fxMode: "usd-fx", d: 55, url: "https://www.gog.com/en/game/cyberpunk_2077" }
+      { s: "xbox", title: "Cyberpunk 2077 • Xbox PC", usd: 17.99, tl: 629.65, fxMode: "usd-fx", d: 70, url: "https://www.xbox.com/tr-TR/games/store/cyberpunk-2077/bx3m8l83bbrw" },
+      { s: "epic", title: "Cyberpunk 2077 • Epic", usd: 23.99, tl: 839.65, fxMode: "usd-fx", d: 60, url: "https://store.epicgames.com/en-US/p/cyberpunk-2077" },
+      { s: "gog", title: "Cyberpunk 2077 • GOG", usd: 20.99, tl: 734.65, fxMode: "usd-fx", d: 65, url: "https://www.gog.com/en/game/cyberpunk_2077" }
     ]
   },
   {
     query: "Hades",
     offers: [
       { s: "steam", title: "Hades • Steam", usd: 8.74, tl: 305.9, fxMode: "usd-fx", d: 65, url: "https://store.steampowered.com/app/1145360/Hades/" },
-      { s: "xbox", title: "Hades • Xbox PC", usd: 9.99, tl: 349.65, fxMode: "usd-fx", d: 60, url: "https://www.xbox.com/tr-TR/games/store/hades/9p8ld26815c6" },
+      { s: "xbox", title: "Hades • Xbox PC", usd: 8.74, tl: 305.9, fxMode: "usd-fx", d: 65, url: "https://www.xbox.com/tr-TR/games/store/hades/9p8ld26815c6" },
       { s: "epic", title: "Hades • Epic", usd: 8.74, tl: 305.9, fxMode: "usd-fx", d: 65, url: "https://store.epicgames.com/en-US/p/hades" },
       { s: "gog", title: "Hades • GOG", usd: 8.74, tl: 305.9, fxMode: "usd-fx", d: 65, url: "https://www.gog.com/en/game/hades" }
     ]
@@ -36,7 +36,7 @@ const POOL_ITEMS = [
     query: "Baldur's Gate 3",
     offers: [
       { s: "steam", title: "Baldur's Gate 3 • Steam", usd: 59.99, tl: 2099.65, fxMode: "usd-fx", d: 0, url: "https://store.steampowered.com/app/1086940/Baldurs_Gate_3/" },
-      { s: "xbox", title: "Baldur's Gate 3 • Xbox PC", usd: 69.99, tl: 2449.65, fxMode: "usd-fx", d: 0, url: "https://www.xbox.com/tr-TR/games/store/baldurs-gate-3/9nd58l57v1pf" },
+      { s: "xbox", title: "Baldur's Gate 3 • Xbox PC", usd: 62.99, tl: 2204.65, fxMode: "usd-fx", d: 10, url: "https://www.xbox.com/tr-TR/games/store/baldurs-gate-3/9nd58l57v1pf" },
       { s: "epic", title: "Baldur's Gate 3 • Epic", usd: 59.99, tl: 2099.65, fxMode: "usd-fx", d: 0, url: "https://store.epicgames.com/en-US/browse?q=Baldur%27s%20Gate%203" },
       { s: "gog", title: "Baldur's Gate 3 • GOG", usd: 53.99, tl: 1889.65, fxMode: "usd-fx", d: 10, url: "https://www.gog.com/en/game/baldurs_gate_iii" }
     ]
@@ -54,7 +54,7 @@ const POOL_ITEMS = [
     query: "Red Dead Redemption 2",
     offers: [
       { s: "steam", title: "Red Dead Redemption 2 • Steam", usd: 19.79, tl: 692.65, fxMode: "usd-fx", d: 67, url: "https://store.steampowered.com/app/1174180/Red_Dead_Redemption_2/" },
-      { s: "xbox", title: "Red Dead Redemption 2 • Xbox PC", usd: 19.79, tl: 692.65, fxMode: "usd-fx", d: 67, url: "https://www.xbox.com/tr-TR/games/store/red-dead-redemption-2/9n2zdn7nwqkv" },
+      { s: "xbox", title: "Red Dead Redemption 2 • Xbox PC", usd: 14.99, tl: 524.65, fxMode: "usd-fx", d: 75, url: "https://www.xbox.com/tr-TR/games/store/red-dead-redemption-2/9n2zdn7nwqkv" },
       { s: "epic", title: "Red Dead Redemption 2 • Epic", usd: 14.99, tl: 524.65, fxMode: "usd-fx", d: 75, url: "https://store.epicgames.com/en-US/p/red-dead-redemption-2" },
       { s: "gog", title: "Red Dead Redemption 2 • GOG", usd: 19.79, tl: 692.65, fxMode: "usd-fx", d: 67, url: "https://www.gog.com/en/games?query=Red%20Dead%20Redemption%202" }
     ]
