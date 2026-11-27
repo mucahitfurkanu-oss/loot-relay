@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v7-no-more-train";
+const RELAY_VERSION = "v8-final-filter";
 
 const cache = new Map();
 
@@ -345,7 +345,8 @@ async function queryEpic(q) {
 
   if (directOffers.length > 0) return directOffers;
 
-  return queryCheapSharkByGameIds(25, "epic", "Epic (CheapShark)", q);
+  const fallback = await queryCheapSharkByGameIds(25, "epic", "Epic (CheapShark)", q);
+  return fallback.filter((item) => matchesQuery(item.title, q));
 }
 
 const server = http.createServer(async (req, res) => {
