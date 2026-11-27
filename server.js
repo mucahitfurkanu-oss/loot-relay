@@ -3,7 +3,7 @@ import http from "node:http";
 const PORT = process.env.PORT || 3000;
 const RELAY_TOKEN = process.env.RELAY_TOKEN || "";
 const CACHE_TTL_MS = 10 * 60 * 1000;
-const RELAY_VERSION = "v6-expose-train";
+const RELAY_VERSION = "v7-no-more-train";
 
 const cache = new Map();
 
@@ -22,19 +22,24 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function getQueryTerms(q) {
-  return String(q || "")
+function normalizeText(str) {
+  return String(str || "")
     .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function getQueryTerms(q) {
+  return normalizeText(q)
     .split(/\s+/)
-    .map((t) => t.replace(/[^a-z0-9]/g, ""))
     .filter((t) => t.length >= 2);
 }
 
 function matchesQuery(title, q) {
-  const cleanTitle = String(title || "").toLowerCase();
+  const normTitle = normalizeText(title);
   const terms = getQueryTerms(q);
-  if (terms.length === 0) return false;
-  return terms.every((term) => cleanTitle.includes(term));
+  if (!normTitle || terms.length === 0) return false;
+  return terms.every((term) => normTitle.includes(term));
 }
 
 function parsePriceValue(val) {
@@ -118,7 +123,7 @@ async function fetchJson(url, options = {}) {
 async function queryCheapSharkByGameIds(storeId, storeCode, labelSuffix, q) {
   const listUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
     q
-  )}&limit=12`;
+  )}&limit=15`;
   const games = await fetchJson(listUrl, {
     headers: { Referer: "https://www.cheapshark.com/" }
   });
@@ -395,7 +400,7 @@ const server = http.createServer(async (req, res) => {
     if (store === "epic" || store === "epic-raw") {
       const csUrl = `https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(
         q
-      )}&limit=12`;
+      )}&limit=15`;
       const games = await fetchJson(csUrl, {
         headers: { Referer: "https://www.cheapshark.com/" }
       });
