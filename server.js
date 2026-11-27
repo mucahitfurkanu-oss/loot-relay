@@ -21,6 +21,17 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+function matchesQuery(title, q) {
+  const cleanTitle = String(title || "").toLowerCase();
+  const terms = String(q || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/[^a-z0-9]/g, ""))
+    .filter((t) => t.length >= 2);
+  if (terms.length === 0) return true;
+  return terms.some((term) => cleanTitle.includes(term));
+}
+
 function parsePriceValue(val) {
   if (val == null) return null;
   if (typeof val === "number") return Number.isFinite(val) ? val : null;
@@ -99,6 +110,46 @@ async function fetchJson(url, options = {}) {
   }
 }
 
+async function queryCheapSharkStore(storeId, storeCode, labelSuffix, q) {
+  const csUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=${storeId}&title=${encodeURIComponent(
+    q
+  )}&pageSize=20`;
+  const csDeals = await fetchJson(csUrl, {
+    headers: { Referer: "https://www.cheapshark.com/" }
+  });
+
+  if (!Array.isArray(csDeals) || csDeals.length === 0) return [];
+
+  const filtered = csDeals.filter((d) => d && d.title && matchesQuery(d.title, q));
+  const pool = filtered.length > 0 ? filtered : csDeals;
+
+  return pool
+    .filter((d) => d && d.title && d.salePrice != null && matchesQuery(d.title, q))
+    .slice(0, 8)
+    .map((d) => {
+      const disc = Number(d.salePrice);
+      const orig = Number(d.normalPrice);
+      if (!Number.isFinite(disc) || disc < 0) return null;
+
+      return {
+        s: storeCode,
+        title: `${d.title} • ${labelSuffix}`,
+        usd: disc,
+        fxMode: "usd-fx",
+        d:
+          orig > disc
+            ? Math.round(((orig - disc) / orig) * 100)
+            : Math.round(Number(d.savings || 0)),
+        url: d.dealID
+          ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
+              d.dealID
+            )}`
+          : `https://www.cheapshark.com/`
+      };
+    })
+    .filter(Boolean);
+}
+
 async function queryGog(q) {
   const url = `https://catalog.gog.com/v1/catalog?limit=25&order=desc:score&productType=in:game&query=${encodeURIComponent(
     q
@@ -115,52 +166,63 @@ async function queryGog(q) {
     data?.data?.products ||
     [];
 
-  if (!Array.isArray(list) || list.length === 0) return [];
+  const directOffers = Array.isArray(list)
+    ? list
+        .filter(
+          (item) =>
+            item &&
+            item.title &&
+            matchesQuery(item.title, q) &&
+            item.price &&
+            typeof item.price === "object"
+        )
+        .map((item) => {
+          const p = item.price;
+          let disc = extractAnyPrice(
+            p.finalMoney ?? p.finalPrice ?? p.final ?? p
+          );
+          let orig = extractAnyPrice(p.baseMoney ?? p.basePrice ?? p.base ?? null);
 
-  return list
-    .filter((item) => item && item.title && item.price && typeof item.price === "object")
-    .map((item) => {
-      const p = item.price;
-      let disc = extractAnyPrice(
-        p.finalMoney ?? p.finalPrice ?? p.final ?? p
-      );
-      let orig = extractAnyPrice(p.baseMoney ?? p.basePrice ?? p.base ?? null);
+          if (disc != null && disc >= 100 && Number.isInteger(disc)) {
+            disc = Number((disc / 100).toFixed(2));
+          }
+          if (orig != null && orig >= 100 && Number.isInteger(orig)) {
+            orig = Number((orig / 100).toFixed(2));
+          }
 
-      if (disc != null && disc >= 100 && Number.isInteger(disc)) {
-        disc = Number((disc / 100).toFixed(2));
-      }
-      if (orig != null && orig >= 100 && Number.isInteger(orig)) {
-        orig = Number((orig / 100).toFixed(2));
-      }
+          if (disc == null || !Number.isFinite(disc) || disc < 0) return null;
 
-      if (disc == null || !Number.isFinite(disc) || disc < 0) return null;
+          const slug =
+            item.slug ||
+            (item.storeLink ? String(item.storeLink).split("/game/")[1] : "");
 
-      const slug =
-        item.slug ||
-        (item.storeLink ? String(item.storeLink).split("/game/")[1] : "");
+          return {
+            s: "gog",
+            title: `${item.title} • GOG Relay`,
+            usd: disc,
+            fxMode: "usd-fx",
+            d:
+              orig && orig > disc
+                ? Math.round(((orig - disc) / orig) * 100)
+                : Number(p.discountPercentage || p.discount || 0),
+            url: slug
+              ? `https://www.gog.com/en/game/${encodeURIComponent(
+                  String(slug).replace(/^\/+|\/+$/g, "")
+                )}`
+              : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
+          };
+        })
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
 
-      return {
-        s: "gog",
-        title: `${item.title} • GOG Relay`,
-        usd: disc,
-        fxMode: "usd-fx",
-        d:
-          orig && orig > disc
-            ? Math.round(((orig - disc) / orig) * 100)
-            : Number(p.discountPercentage || p.discount || 0),
-        url: slug
-          ? `https://www.gog.com/en/game/${encodeURIComponent(
-              String(slug).replace(/^\/+|\/+$/g, "")
-            )}`
-          : `https://www.gog.com/en/games?query=${encodeURIComponent(q)}`
-      };
-    })
-    .filter(Boolean)
-    .slice(0, 8);
+  if (directOffers.length > 0) return directOffers;
+
+  // GOG catalog fiyat vermiyorsa CheapShark storeID=31 (GOG) yedeği
+  return queryCheapSharkStore(31, "gog", "GOG (CheapShark)", q);
 }
 
 async function queryEpic(q) {
-  // 1) Direct Epic GraphQL attempt
   const graphqlBody = {
     query: `
       query searchStoreQuery($allowCountries: String, $category: String, $count: Int, $country: String, $keywords: String, $locale: String, $sortBy: String, $sortDir: String, $withPrice: Boolean) {
@@ -209,7 +271,7 @@ async function queryEpic(q) {
 
   const elements = data?.data?.Catalog?.searchStore?.elements || [];
   const directOffers = elements
-    .filter((el) => el && el.title && el.price?.totalPrice)
+    .filter((el) => el && el.title && matchesQuery(el.title, q) && el.price?.totalPrice)
     .slice(0, 8)
     .map((el) => {
       const p = el.price.totalPrice;
@@ -245,41 +307,8 @@ async function queryEpic(q) {
 
   if (directOffers.length > 0) return directOffers;
 
-  // 2) Fallback via CheapShark API (storeID=25 -> Epic Games Store) when Epic WAF blocks server IP
-  const csUrl = `https://www.cheapshark.com/api/1.0/deals?storeID=25&title=${encodeURIComponent(
-    q
-  )}&pageSize=12`;
-  const csDeals = await fetchJson(csUrl, {
-    headers: { Referer: "https://www.cheapshark.com/" }
-  });
-
-  if (!Array.isArray(csDeals) || csDeals.length === 0) return [];
-
-  return csDeals
-    .filter((d) => d && d.title && d.salePrice != null)
-    .slice(0, 8)
-    .map((d) => {
-      const disc = Number(d.salePrice);
-      const orig = Number(d.normalPrice);
-      if (!Number.isFinite(disc) || disc < 0) return null;
-
-      return {
-        s: "epic",
-        title: `${d.title} • Epic (CheapShark)`,
-        usd: disc,
-        fxMode: "usd-fx",
-        d:
-          orig > disc
-            ? Math.round(((orig - disc) / orig) * 100)
-            : Math.round(Number(d.savings || 0)),
-        url: d.dealID
-          ? `https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(
-              d.dealID
-            )}`
-          : `https://store.epicgames.com/en-US/browse?q=${encodeURIComponent(q)}`
-      };
-    })
-    .filter(Boolean);
+  // Epic GraphQL 403/boş dönerse CheapShark storeID=25 (Epic Games) yedeği
+  return queryCheapSharkStore(25, "epic", "Epic (CheapShark)", q);
 }
 
 const server = http.createServer(async (req, res) => {
