@@ -1,22 +1,39 @@
 import http from "node:http";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v26-gog-try";
+const VER = "v27-katalog-havuzu";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
 const FALLBACK_USD_TRY = 50.74;
 const FALLBACK_EUR_TRY = 55.68;
 
+// Sitedeki katalogla aynı liste (worker.js içindeki CATALOG_TITLES)
 const QUERIES = [
-  "Cyberpunk 2077",
-  "Red Dead Redemption 2",
-  "The Witcher 3: Wild Hunt",
-  "Hades",
-  "Baldur's Gate 3",
-  "Elden Ring",
-  "Clair Obscur: Expedition 33"
+  "Marvel's Spider-Man 2", "Resident Evil Requiem", "Forza Horizon 6", "Crimson Desert", "007 First Light",
+  "EA SPORTS FC 27", "Battlefield 6", "Dying Light: The Beast", "DOOM: The Dark Ages", "Kingdom Come: Deliverance II",
+  "Assassin's Creed Shadows", "God of War Ragnarök", "Final Fantasy VII Rebirth", "Alan Wake 2", "Hogwarts Legacy",
+  "Resident Evil 4", "Elden Ring", "Baldur's Gate 3", "The Witcher 3 Remastered", "Cyberpunk 2077",
+  "Control Resonant", "Resonance: A Plague Tale Legacy", "High on Life 2", "The Outer Worlds 2",
+  "South of Midnight", "The Alters", "WUCHANG: Fallen Feathers", "Like a Dragon: Pirate Yakuza in Hawaii",
+  "The Last of Us Part II Remastered", "Deliver At All Costs", "EA SPORTS FC 26", "Frostpunk 2",
+  "Senua's Saga: Hellblade II", "Banishers: Ghosts of New Eden", "Suicide Squad: Kill the Justice League",
+  "Diablo IV", "Star Wars Jedi: Survivor", "Dead Space", "Cities: Skylines II", "Mortal Kombat 1",
+  "Assassin's Creed Mirage", "Dead Island 2", "Marvel's Spider-Man Remastered", "Marvel's Spider-Man: Miles Morales",
+  "Ghostrunner 2", "Sherlock Holmes The Awakened", "Dying Light 2 Stay Human", "Need for Speed Unbound",
+  "The Callisto Protocol", "Sifu", "Ghostwire: Tokyo", "Tiny Tina's Wonderlands",
+  "Resident Evil Village", "Deathloop", "Assassin's Creed Valhalla", "Watch Dogs: Legion",
+  "Death Stranding", "Resident Evil 3", "Call of Duty: Modern Warfare",
+  "Borderlands 3", "Control", "Resident Evil 2", "Anno 1800", "Total War: Three Kingdoms",
+  "Two Point Hospital", "Ni no Kuni II: Revenant Kingdom", "Outlast 2", "Star Wars Battlefront II",
+  "Chivalry 2", "Civilization VI", "Overcooked", "Rise of the Tomb Raider", "The Witcher 3: Wild Hunt",
+  "Batman: Arkham Knight", "The Wolf Among Us", "Batman: Arkham Asylum", "Red Dead Redemption 2", "Grand Theft Auto V"
 ];
+
+// Mağazalarda farklı adla geçen oyunlar
+const SEARCH_ALIASES = { "The Witcher 3 Remastered": "The Witcher 3: Wild Hunt" };
+const POOL_GAP_MS = Number(process.env.POOL_GAP_MS || 1500); // mağazaları yormamak için oyunlar arası bekleme
+const POOL_REFRESH_MS = 30 * 60 * 1000;
 
 const STOP_WORDS = new Set(["the", "of", "and", "a", "an", "for", "to", "in", "on", "at"]);
 
@@ -441,29 +458,32 @@ async function getStoreOffers(store, q) {
 
 let epicTurn = Promise.resolve();
 
+// Fiyatlar tek tek toplanır; hazır olan oyun hemen /pool içinde görünür
+const poolMap = new Map();
+
 async function buildPool() {
-  const now = new Date().toISOString();
-  const results = [];
   for (const q of QUERIES) {
+    const term = SEARCH_ALIASES[q] || q;
     const [steam, xbox, epic, gog] = await Promise.all([
-      getStoreOffers("steam", q),
-      getStoreOffers("xbox", q),
-      (epicTurn = epicTurn.then(() => getStoreOffers("epic", q))),
-      getStoreOffers("gog", q)
+      getStoreOffers("steam", term),
+      getStoreOffers("xbox", term),
+      (epicTurn = epicTurn.then(() => getStoreOffers("epic", term))),
+      getStoreOffers("gog", term)
     ]);
     const offers = [...steam, ...xbox, ...epic, ...gog];
-    results.push({ query: q, steam, xbox, epic, gog, offers, updatedAt: now });
+    // Geçici hata olursa önceki fiyat korunur
+    if (offers.length) poolMap.set(q, { query: q, steam, xbox, epic, gog, offers, updatedAt: new Date().toISOString() });
+    await new Promise((r) => setTimeout(r, POOL_GAP_MS));
   }
-  return results;
 }
 
 // Havuz arka planda hazırlanır; /pool isteği beklemeden son hali döndürür
-let pool = [];
 let poolRefresh = null;
+let lastRefresh = 0;
 function refreshPool() {
-  if (!poolRefresh) {
+  if (!poolRefresh && Date.now() - lastRefresh >= POOL_REFRESH_MS) {
     poolRefresh = buildPool()
-      .then((items) => { pool = items; })
+      .then(() => { lastRefresh = Date.now(); })
       .catch((e) => console.error("Havuz hatası", e))
       .finally(() => { poolRefresh = null; });
   }
@@ -481,11 +501,11 @@ function sendJson(res, code, body) {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url || "/", "http://localhost:" + PORT);
   if (u.pathname === "/health") {
-    return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, queries: QUERIES.length, poolReady: pool.length > 0, lastErrors });
+    return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, queries: QUERIES.length, poolReady: poolMap.size > 0, pooled: poolMap.size, lastErrors });
   }
   if (u.pathname === "/pool") {
     refreshPool(); // bekletmeden yenile (önbellek gereksiz isteği önler)
-    const items = pool;
+    const items = Array.from(poolMap.values());
     const totalOffers = items.reduce((n, x) => n + x.offers.length, 0);
     return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, count: items.length, totalOffers, items });
   }
@@ -503,5 +523,5 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log("Listening", PORT, VER);
   refreshPool();
-  setInterval(refreshPool, TTL_MS);
+  setInterval(refreshPool, 60 * 1000);
 });
