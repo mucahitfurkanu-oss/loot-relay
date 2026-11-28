@@ -1,14 +1,15 @@
 import http from "node:http";
+import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v27-katalog-havuzu";
+const VER = "v28-otomatik-liste";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
 const FALLBACK_USD_TRY = 50.74;
 const FALLBACK_EUR_TRY = 55.68;
 
-// Sitedeki katalogla aynı liste (worker.js içindeki CATALOG_TITLES)
+// Yedek liste: site adresine ulaşılamazsa bunlar kullanılır
 const QUERIES = [
   "Marvel's Spider-Man 2", "Resident Evil Requiem", "Forza Horizon 6", "Crimson Desert", "007 First Light",
   "EA SPORTS FC 27", "Battlefield 6", "Dying Light: The Beast", "DOOM: The Dark Ages", "Kingdom Come: Deliverance II",
@@ -32,8 +33,16 @@ const QUERIES = [
 
 // Mağazalarda farklı adla geçen oyunlar
 const SEARCH_ALIASES = { "The Witcher 3 Remastered": "The Witcher 3: Wild Hunt" };
-const POOL_GAP_MS = Number(process.env.POOL_GAP_MS || 1500); // mağazaları yormamak için oyunlar arası bekleme
+// ---- Ayarlar (Render > Environment) ----
+const SITE_URL = String(process.env.SITE_URL || "").trim().replace(/\/+$/, ""); // ör. https://siten.workers.dev
+const POOL_SIZE = Math.min(1000, Math.max(50, Number(process.env.POOL_SIZE) || 300)); // fiyatı hazır tutulacak oyun sayısı
+const POOL_GAP_MS = Number(process.env.POOL_GAP_MS || 2500); // mağazaları yormamak için oyunlar arası bekleme
 const POOL_REFRESH_MS = 30 * 60 * 1000;
+const PRIORITY_COUNT = 100;                    // listenin başındaki oyunlar her turda yenilenir
+const STALE_MS = 6 * 60 * 60 * 1000;           // bundan eski fiyat gösterilmez
+const TITLES_TTL_MS = 24 * 60 * 60 * 1000;     // oyun listesi günde bir yenilenir
+const TITLES_RETRY_MS = 30 * 60 * 1000;
+const RATE_LIMIT_BACKOFF_MS = 15 * 60 * 1000;  // 429 veren mağazaya ara verilir
 
 const STOP_WORDS = new Set(["the", "of", "and", "a", "an", "for", "to", "in", "on", "at"]);
 
@@ -48,14 +57,17 @@ const BLOCKED_WORDS = new Set([
 
 const cache = new Map();
 const EMPTY_TTL_MS = 60 * 1000; // boş/başarısız sonuç kısa süre saklanır
-const MAX_CACHE = 500;
+const MAX_CACHE = 1500;
 const EPIC_BACKOFF_MS = 6 * 60 * 60 * 1000; // 403 sonrası Epic bu süre sorgulanmaz
 let epicBlockedUntil = 0;
 const lastErrors = {}; // hangi sitenin ne hata verdiği, /health içinde görünür
+const hostPause = {};  // mağaza adresi -> bu zamana kadar istek atılmaz
+const STORE_HOSTS = { steam: "store.steampowered.com", xbox: "displaycatalog.mp.microsoft.com", epic: "store.epicgames.com", gog: "catalog.gog.com" };
+const isPaused = (store) => (hostPause[STORE_HOSTS[store]] || 0) > Date.now() || (store === "epic" && epicBlockedUntil > Date.now());
 
 function noteError(url, reason) {
   const host = new URL(url).hostname;
-  lastErrors[host] = { reason, at: new Date().toISOString() };
+  lastErrors[host] = { reason, at: new Date().toISOString(), url: String(url).slice(0, 300) };
   console.warn("Alınamadı:", host, reason);
 }
 
@@ -111,6 +123,8 @@ function isExactOrCoreGameMatch(query, found) {
 }
 
 async function fetchText(url, headers = {}, timeoutMs = 7500) {
+  const host = new URL(url).hostname;
+  if ((hostPause[host] || 0) > Date.now()) return null;
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
@@ -125,6 +139,7 @@ async function fetchText(url, headers = {}, timeoutMs = 7500) {
     });
     if (!res.ok) {
       noteError(url, "HTTP " + res.status);
+      if (res.status === 429) hostPause[host] = Date.now() + RATE_LIMIT_BACKOFF_MS;
       if (res.status === 403 && new URL(url).hostname === "store.epicgames.com") {
         epicBlockedUntil = Date.now() + EPIC_BACKOFF_MS;
       }
@@ -458,22 +473,94 @@ async function getStoreOffers(store, q) {
 
 let epicTurn = Promise.resolve();
 
-// Fiyatlar tek tek toplanır; hazır olan oyun hemen /pool içinde görünür
+// ---- Oyun listesi: sitenin kataloğundan otomatik alınır ----
+let titles = QUERIES.slice(0, POOL_SIZE);
+let titlesFrom = "yedek liste";
+let titlesNextAt = 0;
+
+async function siteJson(path) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const res = await fetch(SITE_URL + path, { signal: ctl.signal, headers: { Accept: "application/json" } });
+    if (!res.ok) { noteError(SITE_URL + path, "HTTP " + res.status); return null; }
+    return await res.json();
+  } catch (e) {
+    noteError(SITE_URL + path, e.name);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function refreshTitles() {
+  if (!SITE_URL || Date.now() < titlesNextAt) return;
+  titlesNextAt = Date.now() + TITLES_RETRY_MS;
+  const found = new Map();
+  const add = (data) => (data?.items || []).forEach((g) => {
+    const t = String(g?.title || "").trim().slice(0, 120);
+    if (norm(t) && !found.has(norm(t)) && found.size < POOL_SIZE) found.set(norm(t), t);
+  });
+  let complete = true;
+  for (let page = 1; page <= 20 && found.size < POOL_SIZE; page++) {
+    const data = await siteJson("/api/catalog?page=" + page);
+    if (!data?.items?.length) { complete = false; break; }
+    add(data);
+    for (let part = 1; part < (data.parts || 1); part++) {
+      const more = await siteJson("/api/catalog?page=" + page + "&part=" + part);
+      if (!more) complete = false;
+      add(more);
+    }
+    if (!data.hasMore) break;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (!found.size) return;
+  // Site listesi eksik kalırsa yedek listeyle tamamlanır
+  if (!complete) QUERIES.forEach((t) => add({ items: [{ title: t }] }));
+  titles = Array.from(found.values());
+  titlesFrom = complete ? "site" : "site (eksik) + yedek";
+  if (complete) titlesNextAt = Date.now() + TITLES_TTL_MS;
+  const keep = new Set(titles);
+  for (const key of poolMap.keys()) if (!keep.has(key)) poolMap.delete(key);
+}
+
+// ---- Fiyat havuzu: fiyatlar tek tek toplanır, hazır olan oyun hemen /pool içinde görünür ----
 const poolMap = new Map();
+const tried = new Set(); // en az bir kez sorgulananlar
+let half = 0;
+
+// Her turda: öncelikli oyunlar + hiç sorgulanmamışlar + kalanların yarısı
+function cycleList() {
+  return titles.filter((t, i) => i < PRIORITY_COUNT || !tried.has(t) || i % 2 === half);
+}
+
+async function updateTitle(q) {
+  const term = (SEARCH_ALIASES[q] || q).replace(/[™®©]/g, "").trim();
+  const prev = poolMap.get(q);
+  const results = await Promise.all(STORES.map((store) => {
+    // Ara verilen mağazanın eski fiyatı bir süre daha korunur
+    if (isPaused(store)) {
+      return Promise.resolve(prev && Date.now() - Date.parse(prev.updatedAt) < STALE_MS ? prev.offers.filter((o) => o.s === store) : []);
+    }
+    return getStoreOffers(store, term);
+  }));
+  const offers = results.flat();
+  tried.add(q);
+  if (offers.length) poolMap.set(q, { query: q, offers, updatedAt: new Date().toISOString() });
+}
 
 async function buildPool() {
-  for (const q of QUERIES) {
-    const term = SEARCH_ALIASES[q] || q;
-    const [steam, xbox, epic, gog] = await Promise.all([
-      getStoreOffers("steam", term),
-      getStoreOffers("xbox", term),
-      (epicTurn = epicTurn.then(() => getStoreOffers("epic", term))),
-      getStoreOffers("gog", term)
-    ]);
-    const offers = [...steam, ...xbox, ...epic, ...gog];
-    // Geçici hata olursa önceki fiyat korunur
-    if (offers.length) poolMap.set(q, { query: q, steam, xbox, epic, gog, offers, updatedAt: new Date().toISOString() });
+  await refreshTitles();
+  const list = cycleList();
+  half = 1 - half;
+  for (const q of list) {
+    // Steam ara verdiyse tur bekletilir
+    while (isPaused("steam")) await new Promise((r) => setTimeout(r, 60 * 1000));
+    try { await updateTitle(q); } catch (e) { console.error("Oyun alınamadı", q, e); }
     await new Promise((r) => setTimeout(r, POOL_GAP_MS));
+  }
+  for (const [key, item] of poolMap) {
+    if (Date.now() - Date.parse(item.updatedAt) > STALE_MS) poolMap.delete(key);
   }
 }
 
@@ -491,17 +578,29 @@ function refreshPool() {
 }
 
 function sendJson(res, code, body) {
-  res.writeHead(code, {
+  let data = Buffer.from(JSON.stringify(body));
+  const headers = {
     "Content-Type": "application/json; charset=utf-8",
-    "Access-Control-Allow-Origin": "*"
-  });
-  res.end(JSON.stringify(body));
+    "Access-Control-Allow-Origin": "*",
+    "Vary": "Accept-Encoding"
+  };
+  if (data.length > 2048 && /\bgzip\b/.test(res.req?.headers["accept-encoding"] || "")) {
+    data = zlib.gzipSync(data);
+    headers["Content-Encoding"] = "gzip";
+  }
+  res.writeHead(code, headers);
+  res.end(data);
 }
 
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url || "/", "http://localhost:" + PORT);
   if (u.pathname === "/health") {
-    return sendJson(res, 200, { ok: true, ver: VER, stores: STORES, queries: QUERIES.length, poolReady: poolMap.size > 0, pooled: poolMap.size, lastErrors });
+    return sendJson(res, 200, {
+      ok: true, ver: VER, stores: STORES, queries: titles.length, poolSize: POOL_SIZE, listSource: titlesFrom,
+      siteUrlSet: Boolean(SITE_URL), poolReady: poolMap.size > 0, pooled: poolMap.size, tried: tried.size,
+      missing: titles.filter((t) => tried.has(t) && !poolMap.has(t)).slice(0, 30),
+      paused: STORES.filter(isPaused), lastErrors
+    });
   }
   if (u.pathname === "/pool") {
     refreshPool(); // bekletmeden yenile (önbellek gereksiz isteği önler)
