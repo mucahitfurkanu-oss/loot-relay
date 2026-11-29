@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v28-otomatik-liste";
+const VER = "v29-yeni-oyunlar";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -15,20 +15,17 @@ const QUERIES = [
   "EA SPORTS FC 27", "Battlefield 6", "Dying Light: The Beast", "DOOM: The Dark Ages", "Kingdom Come: Deliverance II",
   "Assassin's Creed Shadows", "God of War Ragnarök", "Final Fantasy VII Rebirth", "Alan Wake 2", "Hogwarts Legacy",
   "Resident Evil 4", "Elden Ring", "Baldur's Gate 3", "The Witcher 3 Remastered", "Cyberpunk 2077",
-  "Control Resonant", "Resonance: A Plague Tale Legacy", "High on Life 2", "The Outer Worlds 2",
-  "South of Midnight", "The Alters", "WUCHANG: Fallen Feathers", "Like a Dragon: Pirate Yakuza in Hawaii",
-  "The Last of Us Part II Remastered", "Deliver At All Costs", "EA SPORTS FC 26", "Frostpunk 2",
-  "Senua's Saga: Hellblade II", "Banishers: Ghosts of New Eden", "Suicide Squad: Kill the Justice League",
-  "Diablo IV", "Star Wars Jedi: Survivor", "Dead Space", "Cities: Skylines II", "Mortal Kombat 1",
-  "Assassin's Creed Mirage", "Dead Island 2", "Marvel's Spider-Man Remastered", "Marvel's Spider-Man: Miles Morales",
-  "Ghostrunner 2", "Sherlock Holmes The Awakened", "Dying Light 2 Stay Human", "Need for Speed Unbound",
-  "The Callisto Protocol", "Sifu", "Ghostwire: Tokyo", "Tiny Tina's Wonderlands",
-  "Resident Evil Village", "Deathloop", "Assassin's Creed Valhalla", "Watch Dogs: Legion",
-  "Death Stranding", "Resident Evil 3", "Call of Duty: Modern Warfare",
-  "Borderlands 3", "Control", "Resident Evil 2", "Anno 1800", "Total War: Three Kingdoms",
-  "Two Point Hospital", "Ni no Kuni II: Revenant Kingdom", "Outlast 2", "Star Wars Battlefront II",
-  "Chivalry 2", "Civilization VI", "Overcooked", "Rise of the Tomb Raider", "The Witcher 3: Wild Hunt",
-  "Batman: Arkham Knight", "The Wolf Among Us", "Batman: Arkham Asylum", "Red Dead Redemption 2", "Grand Theft Auto V"
+  "ARC Raiders", "Clair Obscur: Expedition 33", "Hollow Knight: Silksong", "Black Myth: Wukong", "Monster Hunter Wilds",
+  "Split Fiction", "HELLDIVERS 2", "Elden Ring Nightreign", "Borderlands 4", "Silent Hill f",
+  "Mafia: The Old Country", "Metal Gear Solid Delta: Snake Eater", "Red Dead Redemption 2", "Grand Theft Auto V", "Control Resonant",
+  "Resonance: A Plague Tale Legacy", "High on Life 2", "The Outer Worlds 2", "South of Midnight", "The Alters",
+  "WUCHANG: Fallen Feathers", "Like a Dragon: Pirate Yakuza in Hawaii", "The Last of Us Part II Remastered", "EA SPORTS FC 26", "Frostpunk 2",
+  "Senua's Saga: Hellblade II", "Diablo IV", "Star Wars Jedi: Survivor", "Dead Space", "Cities: Skylines II",
+  "Mortal Kombat 1", "Assassin's Creed Mirage", "Dead Island 2", "Marvel's Spider-Man Remastered", "Marvel's Spider-Man: Miles Morales",
+  "Ghostrunner 2", "Dying Light 2 Stay Human", "Need for Speed Unbound", "The Callisto Protocol", "Sifu",
+  "Ghostwire: Tokyo", "Resident Evil Village", "Deathloop", "Assassin's Creed Valhalla", "Watch Dogs: Legion",
+  "Death Stranding", "Resident Evil 3", "Call of Duty: Modern Warfare", "Control", "Resident Evil 2",
+  "Anno 1800", "Civilization VI", "Rise of the Tomb Raider", "The Witcher 3: Wild Hunt", "Batman: Arkham Knight"
 ];
 
 // Mağazalarda farklı adla geçen oyunlar
