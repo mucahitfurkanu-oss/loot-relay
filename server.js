@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v29-yeni-oyunlar";
+const VER = "v30-kategoriler";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -32,7 +32,7 @@ const QUERIES = [
 const SEARCH_ALIASES = { "The Witcher 3 Remastered": "The Witcher 3: Wild Hunt" };
 // ---- Ayarlar (Render > Environment) ----
 const SITE_URL = String(process.env.SITE_URL || "").trim().replace(/\/+$/, ""); // ör. https://siten.workers.dev
-const POOL_SIZE = Math.min(1000, Math.max(50, Number(process.env.POOL_SIZE) || 300)); // fiyatı hazır tutulacak oyun sayısı
+const POOL_SIZE = Math.min(1000, Math.max(50, Number(process.env.POOL_SIZE) || 450)); // fiyatı hazır tutulacak oyun sayısı
 const POOL_GAP_MS = Number(process.env.POOL_GAP_MS || 2500); // mağazaları yormamak için oyunlar arası bekleme
 const POOL_REFRESH_MS = 30 * 60 * 1000;
 const PRIORITY_COUNT = 100;                    // listenin başındaki oyunlar her turda yenilenir
@@ -499,6 +499,10 @@ async function refreshTitles() {
     if (norm(t) && !found.has(norm(t)) && found.size < POOL_SIZE) found.set(norm(t), t);
   });
   let complete = true;
+  // Sitenin takip listesi: ilk sayfa + kategorilerin başındaki oyunlar
+  const tracked = await siteJson("/api/titles");
+  if (tracked?.titles?.length) add({ items: tracked.titles.map((title) => ({ title })) });
+  else complete = false;
   for (let page = 1; page <= 20 && found.size < POOL_SIZE; page++) {
     const data = await siteJson("/api/catalog?page=" + page);
     if (!data?.items?.length) { complete = false; break; }
