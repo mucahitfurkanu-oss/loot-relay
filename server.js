@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v33-paket";
+const VER = "v34-tarama";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -90,6 +90,9 @@ function isExactOrCoreGameMatch(query, found) {
   const qNorm = norm(query);
   const fNorm = norm(found);
   if (!qNorm || !fNorm) return false;
+  // "Complete Season" gibi yalnızca sürüm eki farklı olan adlar aynı oyundur
+  const tier = gogMatchTier(query, { title: found });
+  if (tier === 0 || tier === 1) return true;
 
   const qTokens = coreTokens(query);
   const fTokens = coreTokens(found);
