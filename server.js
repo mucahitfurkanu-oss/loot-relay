@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v34-tarama";
+const VER = "v35-xbox";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -316,7 +316,11 @@ async function querySteam(q, fx) {
   return querySteamPack(q, fx);
 }
 
+// Microsoft aramasının bulamayabildiği oyunlar için doğrulanmış ürün kimlikleri
+const XBOX_PRODUCTS = { "south park the fractured but whole": ["9PJNXM82ZX47"] };
+
 async function queryXbox(q, fx) {
+  let known = XBOX_PRODUCTS[gogKey(q).key] || [];
   for (const term of candidateQueries(q)) {
     const auto = await fetchJson(
       "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest?market=TR&languages=tr-TR&productFamilyNames=Games&query=" +
@@ -324,12 +328,15 @@ async function queryXbox(q, fx) {
     );
     const ids = Array.from(
       new Set(
-        (auto?.Results || [])
-          .flatMap((r) => r.Products || [])
-          .filter((p) => p?.ProductId && isExactOrCoreGameMatch(q, p.Title))
-          .map((p) => p.ProductId)
+        known.concat(
+          (auto?.Results || [])
+            .flatMap((r) => r.Products || [])
+            .filter((p) => p?.ProductId && isExactOrCoreGameMatch(q, p.Title))
+            .map((p) => p.ProductId)
+        )
       )
     ).slice(0, 8);
+    known = [];
     if (!ids.length) continue;
 
     const det = await fetchJson(
