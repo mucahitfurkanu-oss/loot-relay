@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v30-kategoriler";
+const VER = "v31-gog";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -338,12 +338,65 @@ function extractGogPrice(prod, fallbackCurrency) {
   return { amount, origAmount, currency };
 }
 
+// ---- GOG ad eşleştirmesi ----
+// Sürüm ekleri (Complete Season, GOTY Edition...) atıldıktan sonra adlar BİREBİR aynı olmalı.
+// Böylece DLC, sezon bileti, müzik paketi ve devam oyunları kendiliğinden elenir.
+const GOG_PREFIX = /^(the|sid meiers|tom clancys|marvels) /;
+const GOG_EDITION_TAIL = / (the complete first season|complete first season|the complete season|complete season|the final cut|the directors cut|game of the year edition|game of the year|goty edition|goty|(digital deluxe|deluxe|ultimate|complete|definitive|gold|royal|legendary|premium|enhanced|special|anniversary|standard|collectors|classic) edition|directors cut|final cut|digital deluxe|deluxe|ultimate|complete|definitive|enhanced|gold|classic|standard|edition|hd)$/;
+const GOG_REMASTER_TAIL = / (remastered|remaster)$/;
+const GOG_ROMAN = { ii: "2", iii: "3", iv: "4", vi: "6", vii: "7", viii: "8", ix: "9" };
+const GOG_ALIASES = { "the witcher 3 remastered": "The Witcher 3: Wild Hunt" };
+
+function gogKey(name) {
+  let s = norm(String(name || "").replace(/&/g, " and "))
+    .split(" ").map(w => GOG_ROMAN[w] || w).join(" ");
+  while (GOG_PREFIX.test(s)) s = s.replace(GOG_PREFIX, "");
+  let remaster = false;
+  for (;;) {
+    if (GOG_REMASTER_TAIL.test(s)) { remaster = true; s = s.replace(GOG_REMASTER_TAIL, ""); }
+    else if (GOG_EDITION_TAIL.test(s)) s = s.replace(GOG_EDITION_TAIL, "");
+    else break;
+  }
+  return { key: s, remaster };
+}
+
+// 0: birebir ad, 1: başka sürüm adı, 2: yalnızca remaster hâli, -1: farklı ürün
+function gogMatchTier(query, product) {
+  if (!product || !product.title) return -1;
+  const type = String(product.productType || "").toLowerCase();
+  if (type && type !== "game" && type !== "pack") return -1;
+  const wanted = GOG_ALIASES[norm(query)] || query;
+  const q = gogKey(wanted);
+  const f = gogKey(product.title);
+  if (!q.key || q.key !== f.key) return -1;
+  if (q.remaster && !f.remaster) return -1;
+  if (norm(product.title) === norm(wanted)) return 0;
+  return !q.remaster && f.remaster ? 2 : 1;
+}
+
+// Tam sürümler arasından en ucuzu; yoksa remaster sürümü
+function pickGogOffer(query, products, toOffer) {
+  const found = products
+    .map(p => ({ tier: gogMatchTier(query, p), p }))
+    .filter(x => x.tier >= 0)
+    .map(x => ({ tier: x.tier, offer: toOffer(x.p) }))
+    .filter(x => x.offer);
+  const main = found.filter(x => x.tier < 2);
+  return (main.length ? main : found).map(x => x.offer).sort((a, b) => a.tl - b.tl).slice(0, 1);
+}
+
+function gogTerms(list, title) {
+  const wanted = GOG_ALIASES[norm(title)] || title;
+  const short = String(wanted).replace(/[™®©]/g, "").replace(/(:|\s[–—-]\s).*$/, "").trim();
+  return Array.from(new Set([wanted].concat(list, short).filter(x => x && x.length >= 2))).slice(0, 4);
+}
+
 async function queryGog(q, fx) {
-  for (const term of candidateQueries(q)) {
+  for (const term of gogTerms(candidateQueries(q), q)) {
     // Önce Türkiye mağazasının TL fiyatı; yanıt gelmezse USD yedeği
     const urls = ["TRY", "USD"].map((cur) => ({
       url:
-        "https://catalog.gog.com/v1/catalog?limit=20&order=desc:score&productType=in:game,pack&query=" +
+        "https://catalog.gog.com/v1/catalog?limit=48&order=desc:score&productType=in:game,pack&query=" +
         encodeURIComponent("like:" + term) +
         "&countryCode=TR&currencyCode=" + cur + "&locale=en-US",
       cur
@@ -357,26 +410,21 @@ async function queryGog(q, fx) {
           ? data.items
           : [];
 
-      const matches = prods.filter((p) => p?.title && isExactOrCoreGameMatch(q, p.title));
-      const exact = matches.filter((p) => norm(p.title) === norm(q)); // birebir ad öncelikli
-      const offers = (exact.length ? exact : matches)
-        .map((p) => {
-          const { amount, origAmount, currency } = extractGogPrice(p, cfg.cur);
-          const slug = p.slug
-            ? `https://www.gog.com/en/game/${encodeURIComponent(p.slug)}`
-            : `https://www.gog.com/en/games?query=${encodeURIComponent(term)}`;
-          return buildOffer({
-            s: "gog",
-            title: `${p.title} • GOG`,
-            currency,
-            amount,
-            origAmount,
-            url: slug,
-            fx
-          });
-        })
-        .filter(Boolean)
-        .sort((a, b) => a.tl - b.tl);
+      const offers = pickGogOffer(q, prods, (p) => {
+        const { amount, origAmount, currency } = extractGogPrice(p, cfg.cur);
+        const slug = p.slug
+          ? `https://www.gog.com/en/game/${encodeURIComponent(p.slug)}`
+          : `https://www.gog.com/en/games?query=${encodeURIComponent(term)}`;
+        return buildOffer({
+          s: "gog",
+          title: `${p.title} • GOG`,
+          currency,
+          amount,
+          origAmount,
+          url: slug,
+          fx
+        });
+      });
       if (offers.length) return offers.slice(0, 1);
     }
   }
