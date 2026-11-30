@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v31-gog";
+const VER = "v32-paket";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -215,6 +215,51 @@ function candidateQueries(q) {
   return Array.from(new Set([q, cleaned].filter((x) => x && x.length >= 2)));
 }
 
+// ---- Steam paketleri ----
+// Bazı oyunlarda (1. bölümü ücretsiz olanlar gibi) tam sürüm yalnızca paket olarak satılır
+// ve mağaza arama API'sinde fiyatı çıkmaz. Arama sayfasındaki paket satırları okunur.
+function steamSearchUrl(term) {
+  return "https://store.steampowered.com/search/results/?term=" + encodeURIComponent(term) +
+    "&cc=TR&l=english&start=0&count=50&ignore_preferences=1&infinite=1";
+}
+
+function parseSteamPackRows(html) {
+  const rows = [];
+  const rx = /<a\s([^>]*data-ds-(?:bundleid|packageid)="\d+[^>]*)>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = rx.exec(String(html || ""))) !== null) {
+    const attrs = m[1], block = m[2];
+    const name = ((block.match(/<span class="title">([\s\S]*?)<\/span>/i) || [])[1] || "")
+      .replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim();
+    const cents = Number((block.match(/data-price-final="(\d+)"/i) || [])[1]);
+    const text = ((block.match(/discount_final_price[^"]*">([^<]*)</i) || [])[1] || "").trim();
+    const currency = /TL|₺/.test(text) ? "TRY" : (text.includes("$") ? "USD" : "");
+    const url = (attrs.match(/href="(https:\/\/store\.steampowered\.com\/(?:bundle|sub)\/\d+)/i) || [])[1];
+    if (!name || !url || !currency || !(cents > 0)) continue;
+    const disc = Number((block.match(/data-discount="(\d+)"/i) || block.match(/discount_pct">-(\d+)%/i) || [])[1]) || 0;
+    rows.push({ name, url: url + "/", amount: cents / 100, currency, disc });
+  }
+  return rows;
+}
+
+async function querySteamPack(q, fx) {
+  const data = await fetchJson(steamSearchUrl(q));
+  return parseSteamPackRows(data?.results_html)
+    .filter((r) => gogMatchTier(q, { title: r.name }) >= 0)
+    .map((r) => buildOffer({
+      s: "steam",
+      title: `${r.name} • Steam (paket)`,
+      currency: r.currency,
+      amount: r.amount,
+      origAmount: r.disc > 0 && r.disc < 100 ? r.amount / (1 - r.disc / 100) : r.amount,
+      url: r.url,
+      fx
+    }))
+    .filter(Boolean)
+    .sort((a, b) => a.tl - b.tl)
+    .slice(0, 1);
+}
+
 async function querySteam(q, fx) {
   for (const term of candidateQueries(q)) {
     const data = await fetchJson(
@@ -236,9 +281,9 @@ async function querySteam(q, fx) {
       )
       .filter(Boolean)
       .sort((a, b) => a.tl - b.tl);
-    if (offers.length) return offers.slice(0, 1);
+    if (offers.some((o) => o.tl > 0)) return offers.slice(0, 1);
   }
-  return [];
+  return querySteamPack(q, fx);
 }
 
 async function queryXbox(q, fx) {
