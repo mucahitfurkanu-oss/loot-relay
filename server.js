@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v32-paket";
+const VER = "v33-paket";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -242,10 +242,37 @@ function parseSteamPackRows(html) {
   return rows;
 }
 
+// Arama sayfasında çıkmayan paketlerin kimlikleri
+const STEAM_BUNDLES = { "life is strange 2": "16140" };
+
+function steamBundleUrl(id) {
+  return "https://store.steampowered.com/actions/ajaxresolvebundles?bundleids=" + id + "&cc=TR&l=english";
+}
+
+function parseSteamBundle(data) {
+  const b = Array.isArray(data) ? data[0] : null;
+  if (!b || !b.bundleid) return null;
+  const text = String(b.formatted_final_price || "");
+  const currency = /TL|₺/.test(text) ? "TRY" : (text.includes("$") ? "USD" : "");
+  const cents = Number(b.final_price);
+  const amount = cents > 0 ? cents / 100 : parseMoneyNumber(text);
+  if (!currency || !(amount > 0)) return null;
+  return {
+    name: String(b.name || ""),
+    url: "https://store.steampowered.com/bundle/" + encodeURIComponent(b.bundleid) + "/",
+    amount,
+    currency,
+    disc: Number(b.discount_percent) || 0
+  };
+}
+
 async function querySteamPack(q, fx) {
+  const bundleId = STEAM_BUNDLES[norm(q)];
+  const known = bundleId ? parseSteamBundle(await fetchJson(steamBundleUrl(bundleId))) : null;
   const data = await fetchJson(steamSearchUrl(q));
   return parseSteamPackRows(data?.results_html)
     .filter((r) => gogMatchTier(q, { title: r.name }) >= 0)
+    .concat(known ? [known] : [])
     .map((r) => buildOffer({
       s: "steam",
       title: `${r.name} • Steam (paket)`,
