@@ -2,7 +2,7 @@ import http from "node:http";
 import zlib from "node:zlib";
 
 const PORT = process.env.PORT || 3000;
-const VER = "v35-xbox";
+const VER = "v36-xbox";
 const STORES = ["steam", "xbox", "epic", "gog"];
 const TTL_MS = 10 * 60 * 1000;
 const FX_BUFFER = 1.035;
@@ -319,19 +319,39 @@ async function querySteam(q, fx) {
 // Microsoft aramasının bulamayabildiği oyunlar için doğrulanmış ürün kimlikleri
 const XBOX_PRODUCTS = { "south park the fractured but whole": ["9PJNXM82ZX47"] };
 
+// Mağaza adındaki platform, yıl ve sürüm eklerini atar (Türkçe sürüm adları dahil)
+const XBOX_EDITION_WORDS = "(?:standart|standard|dijital|digital|deluxe|lüks|altın|gold|ultimate|premium|vault|launch|complete|tam|yılın oyunu|game of the year|goty|cross[- ]?gen|pc)";
+const XBOX_TAIL = new RegExp("\\s*(?:\\((?:pc|windows|\\d{4})\\)|[-–:]\\s*(?:" + XBOX_EDITION_WORDS + "(?:\\s+[a-zçğıöşü]+){0,2}?\\s*(?:edition|bundle|sürüm[a-zçğıöşü]*|paket[a-zçğıöşü]*)?)|[-–:]?\\s*(?:for\\s+)?windows(?:\\s*1[01])?(?:\\s+edition)?|for\\s+pc)\\s*$", "i");
+function xboxTitle(t) {
+  let out = String(t || "").replace(/[™®©]/g, "");
+  for (let i = 0; i < 4; i++) {
+    const next = out.replace(XBOX_TAIL, "");
+    if (next === out || !next.trim()) break;
+    out = next;
+  }
+  return out.trim();
+}
+
 async function queryXbox(q, fx) {
   let known = XBOX_PRODUCTS[gogKey(q).key] || [];
-  for (const term of candidateQueries(q)) {
+  const variants = [
+    "market=TR&languages=tr-TR&productFamilyNames=Games",
+    "market=US&languages=en-US&productFamilyNames=Games",
+    "market=TR&languages=en-US"
+  ];
+  const terms = candidateQueries(q);
+  const plan = [];
+  variants.forEach((v, i) => (i === 0 ? terms : terms.slice(0, 2)).forEach((t) => plan.push([v, t])));
+  for (const [variant, term] of plan) {
     const auto = await fetchJson(
-      "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest?market=TR&languages=tr-TR&productFamilyNames=Games&query=" +
-        encodeURIComponent(term)
+      "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/autosuggest?" + variant + "&query=" + encodeURIComponent(term)
     );
     const ids = Array.from(
       new Set(
         known.concat(
           (auto?.Results || [])
             .flatMap((r) => r.Products || [])
-            .filter((p) => p?.ProductId && isExactOrCoreGameMatch(q, p.Title))
+            .filter((p) => p?.ProductId && isExactOrCoreGameMatch(q, xboxTitle(p.Title)))
             .map((p) => p.ProductId)
         )
       )
@@ -347,11 +367,12 @@ async function queryXbox(q, fx) {
     const offers = [];
     for (const prod of det?.Products || []) {
       const title = prod?.LocalizedProperties?.[0]?.ProductTitle || q;
-      if (!isExactOrCoreGameMatch(q, title)) continue;
+      if (!isExactOrCoreGameMatch(q, xboxTitle(title))) continue;
       for (const sku of prod?.DisplaySkuAvailabilities || []) {
+        if (sku?.Sku?.SkuType && sku.Sku.SkuType !== "full") continue;
         for (const av of sku?.Availabilities || []) {
           const plats = av?.Conditions?.ClientConditions?.AllowedPlatforms || [];
-          const isPc = plats.some((pl) => pl.PlatformName === "Windows.Desktop");
+          const isPc = plats.some((pl) => pl.PlatformName === "Windows.Desktop" || pl.PlatformName === "Windows.Universal");
           const price = av?.OrderManagementData?.Price;
           if (!isPc || !price || av.RemediationRequired || !(av.Actions || []).includes("Purchase")) continue;
           const off = buildOffer({
