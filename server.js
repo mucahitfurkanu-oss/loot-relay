@@ -322,6 +322,7 @@ const XBOX_PRODUCTS = { "south park the fractured but whole": ["9PJNXM82ZX47"] }
 // Mağaza adındaki platform, yıl ve sürüm eklerini atar (Türkçe sürüm adları dahil)
 const XBOX_EDITION_WORDS = "(?:standart|standard|dijital|digital|deluxe|lüks|altın|gold|ultimate|premium|vault|launch|complete|tam|yılın oyunu|game of the year|goty|cross[- ]?gen|pc)";
 const XBOX_TAIL = new RegExp("\\s*(?:\\((?:pc|windows|\\d{4})\\)|[-–:]\\s*(?:" + XBOX_EDITION_WORDS + "(?:\\s+[a-zçğıöşü]+){0,2}?\\s*(?:edition|bundle|sürüm[a-zçğıöşü]*|paket[a-zçğıöşü]*)?)|[-–:]?\\s*(?:for\\s+)?windows(?:\\s*1[01])?(?:\\s+edition)?|for\\s+pc)\\s*$", "i");
+const XBOX_ADDON_RE = /upgrade|yükselt|\bdlc\b|add-?on|ek paket|eklenti|soundtrack|ses kaydı|season pass|sezon geçişi|expansion|genişleme|cosmetic|kozmetik|currency|points|puan paketi|credits|bonus content/i;
 function xboxTitle(t) {
   let out = String(t || "").replace(/[™®©]/g, "");
   for (let i = 0; i < 4; i++) {
@@ -351,7 +352,7 @@ async function queryXbox(q, fx) {
         known.concat(
           (auto?.Results || [])
             .flatMap((r) => r.Products || [])
-            .filter((p) => p?.ProductId && isExactOrCoreGameMatch(q, xboxTitle(p.Title)))
+            .filter((p) => p?.ProductId && !XBOX_ADDON_RE.test(p.Title || "") && isExactOrCoreGameMatch(q, xboxTitle(p.Title)))
             .map((p) => p.ProductId)
         )
       )
@@ -367,7 +368,7 @@ async function queryXbox(q, fx) {
     const offers = [];
     for (const prod of det?.Products || []) {
       const title = prod?.LocalizedProperties?.[0]?.ProductTitle || q;
-      if (!isExactOrCoreGameMatch(q, xboxTitle(title))) continue;
+      if (XBOX_ADDON_RE.test(title || "") || !isExactOrCoreGameMatch(q, xboxTitle(title))) continue;
       for (const sku of prod?.DisplaySkuAvailabilities || []) {
         if (sku?.Sku?.SkuType && sku.Sku.SkuType !== "full") continue;
         for (const av of sku?.Availabilities || []) {
